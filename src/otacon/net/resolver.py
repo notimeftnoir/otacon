@@ -153,7 +153,7 @@ class Resolver:
         except BaseException as initialization_error:
             try:
                 await self.__aexit__()
-            except BaseException as cleanup_error:
+            except (Exception, asyncio.CancelledError) as cleanup_error:
                 initialization_error.add_note(f"Resolver cleanup also failed: {cleanup_error!r}")
             raise
 
@@ -165,7 +165,7 @@ class Resolver:
                 self._wildcard_task.cancel()
             try:
                 await asyncio.gather(self._wildcard_task, return_exceptions=True)
-            except BaseException as close_error:
+            except (Exception, asyncio.CancelledError) as close_error:
                 failures.append(close_error)
 
         close_operations = [
@@ -179,7 +179,7 @@ class Resolver:
         for close in close_operations:
             try:
                 await close()
-            except BaseException as close_error:
+            except (Exception, asyncio.CancelledError) as close_error:
                 failures.append(close_error)
 
         if primary_error is not None:

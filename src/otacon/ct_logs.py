@@ -13,6 +13,7 @@ the other way round, as this module once did, it reported ``facebook.net`` and
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 from collections.abc import Callable
@@ -216,7 +217,7 @@ async def fetch_ct_domains(
         if owns_client:
             try:
                 await http.aclose()
-            except BaseException as close_error:
+            except (Exception, asyncio.CancelledError) as close_error:
                 if operation_error is None:
                     raise
                 operation_error.add_note(f"CT client cleanup also failed: {close_error!r}")
