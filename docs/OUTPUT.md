@@ -66,14 +66,17 @@ Every JSON report records how well the scan itself went, alongside the results:
 | `dns_failures` | Of those, how many failed rather than answering |
 | `probe_failures` | Variants whose check raised an error instead of returning a result |
 | `dnsbl_refused` | True when a reputation list declined to answer at all |
-| `degraded` | True when DNS or probe failures reached 20% — a quiet result is not trustworthy |
+| `dnsbl_unavailable` | True when a DNSBL lookup failed instead of returning a usable answer |
+| `ct_unavailable` | True when Certificate Transparency discovery was incomplete |
+| `degraded` | True when DNS or probe failures reached 20%, or DNSBL/CT results were incomplete — a quiet result is not trustworthy |
 
 A domain that does not exist is an *answer*, not a failure, so a healthy scan of
 a typical target sits around 5% even though most variants are unregistered.
 
 The distinction matters because "does not resolve" and "could not be checked"
-produce the same empty result. When either failure count reaches 20% the
-terminal stops reporting an all-clear and says the scan is inconclusive instead.
+produce the same empty result. When DNS or probe failures reach 20%, or DNSBL/CT
+results are incomplete, the terminal stops reporting an all-clear and says the
+scan is inconclusive instead.
 
 `dnsbl_refused` is its own flag because a refusal is not a clean bill of health.
 Spamhaus declines queries that arrive through large public resolvers and answers
@@ -83,8 +86,8 @@ resolver of your own.
 
 In a pipeline, `--fail-on` does this check for you: when nothing crossed the
 threshold but the scan was degraded, a list refused, or a domain could not be
-scanned, it exits **3** rather than 0. Without `--fail-on`, read `degraded` and
-`dnsbl_refused` from the JSON yourself.
+scanned, it exits **3** rather than 0. Without `--fail-on`, read `degraded`,
+`dnsbl_refused`, `dnsbl_unavailable` and `ct_unavailable` from the JSON yourself.
 
 `degraded` is written for readers of the file; Otacon recomputes it from the
 counters when it loads a report. Reports written before 2.2.0 carry none of

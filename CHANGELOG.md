@@ -30,6 +30,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `PortNumber` aliases in `otacon.core`; unused re-exports in `otacon.cli` and
   the legacy shims. Nothing a scan does changes.
 
+### Added
+
+- Shared report-summary calculations and safe CLI output handling, so risk
+  counts and file-writing behavior stay consistent across commands and reports.
+- Clear incomplete-scan details across console, HTML and Markdown reports when
+  DNS, DNSBL or Certificate Transparency checks could not be verified.
+- Performance and concurrency improvements: concurrent Spamhaus/SURBL queries,
+  overlapped CT discovery and probe/enrichment phases, RDAP TLD registry
+  caching with 429 retry, bounded TLS close timeout, and a dead-network
+  double-timeout circuit breaker.
+
+### Security
+
+- Hardened HTTP, RDAP, CT, Markdown, triage, path validation, and scoring
+  configuration: restricted favicon URLs to standard web ports/host/scheme,
+  validated HTTPS-only RDAP redirects with size caps, capped CT log responses,
+  neutralised Markdown code-span/table injection, validated domains before
+  opening in a browser, rejected reserved Windows device names in any path
+  segment, and allowlisted `ScoringWeights` overrides.
+- Bumped `filelock` to `4.5.1` to resolve known CVEs.
+
 ### Fixed
 
 - DNS queries that time out are retried (3 tries) instead of failing on the
@@ -37,6 +58,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   burst; on such a resolver a `-c 50` scan lost half its lookups and came out
   `degraded`. The guard around each query now outlasts the retries, which it
   used to cut off at the first timeout.
+- DNSBL lookups now use the resolver's retry and health-accounting path, and CT
+  discovery reports malformed entries and truncated candidate lists as
+  incomplete instead of implying a complete result.
+- Cancelling HTTP probes or resolver initialization now cancels and joins
+  outstanding work and closes clients and DNS channels. Cleanup attempts every
+  resource even if one close operation fails, without hiding the original
+  error or cancellation.
+- Invalid UTF-8 in a domain input file now produces a readable CLI error, and
+  the guided workflow warns when it must continue without an unreadable
+  whitelist.
+- Unsafe output paths and failed report writes are reported explicitly rather
+  than being treated as successful exports.
 
 ## [4.0.0] — 2026-10-31
 

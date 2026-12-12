@@ -65,7 +65,7 @@ everything else goes after it.
 | `0` | Scan completed — nothing at or above `--fail-on`, or `--fail-on` was not passed |
 | `1` | Runtime error (bad input, file I/O) |
 | `2` | Threshold breached — at least one registered variant met it |
-| `3` | Nothing breached, but the scan could not verify that: DNS or probes failed, a reputation list refused to answer, or a domain could not be scanned |
+| `3` | Nothing breached, but the scan could not verify that: DNS or probe failures reached the degraded threshold, DNSBL or CT results were incomplete, a reputation list refused to answer, or a domain could not be scanned |
 
 Reports are written with `--json`, `--md`, `--html` and `--csv`; pass as many as
 you like, since every format renders from the same in-memory report.
