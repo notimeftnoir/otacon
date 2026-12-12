@@ -4,7 +4,7 @@ version = "4.0.0"
 description = "Domain impersonation detector — typosquatting, homoglyph & combosquat detection."
 readme = "README.md"
 requires-python = ">=3.12"
-license = { text = "MIT" }
+license = "MIT"
 authors = [{ name = "Gabriel" }]
 keywords = [
     "security", "typosquatting", "osint", "phishing",
@@ -14,7 +14,6 @@ classifiers = [
     "Development Status :: 5 - Production/Stable",
     "Environment :: Console",
     "Intended Audience :: Information Technology",
-    "License :: OSI Approved :: MIT License",
     "Operating System :: OS Independent",
     "Topic :: Security",
     "Topic :: Internet :: Name Service (DNS)",
@@ -62,7 +61,7 @@ Issues = "https://github.com/notimeftnoir/otacon/issues"
 Changelog = "https://github.com/notimeftnoir/otacon/blob/main/CHANGELOG.md"
 
 [build-system]
-requires = ["setuptools>=61.0"]
+requires = ["setuptools>=77.0.0"]
 build-backend = "setuptools.build_meta"
 
 [tool.setuptools.packages.find]

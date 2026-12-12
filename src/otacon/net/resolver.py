@@ -34,16 +34,12 @@ from .whois import fetch_domain_age
 _log = logging.getLogger("otacon.net.resolver")
 
 DEFAULT_CONCURRENCY = 50
-# Cap simultaneous UDP DNS queries so a -c 50 burst (A + AAAA + MX) does not
-# overwhelm home routers or VPN DNS forwarders and trigger cascading timeouts.
-_MAX_DNS_CONCURRENCY = 32
 # RDAP runs over a shared HTTPS pool and tolerates higher concurrency than
 # rate-limited port-43 WHOIS servers.
-_RDAP_CONCURRENCY = 16
-_WHOIS_CONCURRENCY = 4
-# Adaptive EDNS thresholds: switch straight to plain DNS after repeated EDNS
-# drops, and stop doubling timeouts after consecutive total-network timeouts.
-_EDNS_SWITCH_THRESHOLD = 3
+_RDAP_CONCURRENCY = 32
+_WHOIS_CONCURRENCY = 8
+# Dead-network circuit breaker: stop doubling timeouts with the no-EDNS retry
+# after consecutive queries where both resolvers time out, until DNS recovers.
 _DOUBLE_TIMEOUT_CIRCUIT = 5
 # HTTP + HTTPS raced, plus one favicon fetch on a 2xx.
 _CONNECTIONS_PER_PROBE = 3
@@ -73,18 +69,17 @@ class Resolver:
     ) -> None:
         self._concurrency = concurrency
         self._sem = asyncio.Semaphore(concurrency)
-        self._dns_sem = asyncio.Semaphore(min(concurrency, _MAX_DNS_CONCURRENCY))
+        self._http_sem = asyncio.Semaphore(concurrency)
         self._tls_sem = asyncio.Semaphore(concurrency)
         self._rdap_sem = asyncio.Semaphore(_RDAP_CONCURRENCY)
         self._whois_sem = asyncio.Semaphore(_WHOIS_CONCURRENCY)
+        self._rdap_tld_cache: dict[str, str] = {}
         self._dns = aiodns.DNSResolver(timeout=_DNS_TIMEOUT, tries=_DNS_TRIES)
         # Same resolver without EDNS0 (flags=0), asked only after a timeout.
         # Some home routers silently drop EDNS queries for certain names
         # (example.com A: 0/5 with EDNS, 5/5 without) while answering plain
         # ones, so the scan read as degraded on a network that works.
         self._dns_no_edns = aiodns.DNSResolver(timeout=_DNS_TIMEOUT, tries=_DNS_TRIES, flags=0)
-        self._prefer_no_edns = False
-        self._edns_fallback_wins = 0
         self._consecutive_double_timeouts = 0
         self._check_http = check_http
         self._check_whois = check_whois
@@ -176,47 +171,35 @@ class Resolver:
         TXT shows up in ``ScanReport.degraded`` just like one failing on A.
         """
         self.dns_queries += 1
-        primary = self._dns_no_edns if self._prefer_no_edns else self._dns
-        async with self._dns_sem:
+        try:
             try:
+                async with asyncio.timeout(_DNS_DEADLINE):
+                    records = await _query_dns(self._dns, domain, rtype)
+                self._consecutive_double_timeouts = 0
+                return records
+            except Exception as exc:
+                if not is_timeout(exc):
+                    self._consecutive_double_timeouts = 0
+                    raise
+                if self._consecutive_double_timeouts >= _DOUBLE_TIMEOUT_CIRCUIT:
+                    raise
+                _log.debug("%s lookup timed out for %s, retrying without EDNS", rtype, domain)
                 try:
                     async with asyncio.timeout(_DNS_DEADLINE):
-                        records = await _query_dns(primary, domain, rtype)
+                        records = await _query_dns(self._dns_no_edns, domain, rtype)
                     self._consecutive_double_timeouts = 0
                     return records
-                except Exception as exc:
-                    if not is_timeout(exc):
+                except Exception as retry_exc:
+                    if is_timeout(retry_exc):
+                        self._consecutive_double_timeouts += 1
+                    else:
                         self._consecutive_double_timeouts = 0
-                        raise
-                    if (
-                        self._prefer_no_edns
-                        or self._consecutive_double_timeouts >= _DOUBLE_TIMEOUT_CIRCUIT
-                    ):
-                        raise
-                    _log.debug("%s lookup timed out for %s, retrying without EDNS", rtype, domain)
-                    try:
-                        async with asyncio.timeout(_DNS_DEADLINE):
-                            records = await _query_dns(self._dns_no_edns, domain, rtype)
-                        self._consecutive_double_timeouts = 0
-                        self._edns_fallback_wins += 1
-                        if self._edns_fallback_wins >= _EDNS_SWITCH_THRESHOLD:
-                            self._prefer_no_edns = True
-                        return records
-                    except Exception as retry_exc:
-                        if is_timeout(retry_exc):
-                            self._consecutive_double_timeouts += 1
-                        else:
-                            self._consecutive_double_timeouts = 0
-                            if is_negative_answer(retry_exc):
-                                self._edns_fallback_wins += 1
-                                if self._edns_fallback_wins >= _EDNS_SWITCH_THRESHOLD:
-                                    self._prefer_no_edns = True
-                        raise
-            except Exception as exc:
-                if not is_negative_answer(exc):
-                    self.dns_failures += 1
-                _log.debug("%s lookup failed for %s: %r", rtype, domain, exc)
-                return []
+                    raise
+        except Exception as exc:
+            if not is_negative_answer(exc):
+                self.dns_failures += 1
+            _log.debug("%s lookup failed for %s: %r", rtype, domain, exc)
+            return []
 
     async def _query_ips(self, domain: str, rtype: Literal["A", "AAAA"]) -> list[str]:
         return [r.host for r in await self._query(domain, rtype)]
@@ -261,9 +244,7 @@ class Resolver:
         return [_strip_unsafe_chars(r.host).lower() for r in await self._query(domain, "NS")]
 
     async def _check_dnsbl(self, domain: str) -> tuple[bool, str | None]:
-        dns_client = self._dns_no_edns if self._prefer_no_edns else self._dns
-        async with self._dns_sem:
-            listed, source, refused = await check_dnsbl(domain, dns_client, timeout=_DNS_TIMEOUT)
+        listed, source, refused = await check_dnsbl(domain, self._dns, timeout=_DNS_TIMEOUT)
         if refused:
             # Sticky for the whole scan: one refusal means the list is not
             # answering this host, so the report must not read as a clean bill.
@@ -319,6 +300,7 @@ class Resolver:
             client=self._rdap,
             rdap_sem=self._rdap_sem,
             whois_sem=self._whois_sem,
+            rdap_tld_cache=self._rdap_tld_cache,
         )
 
     async def _enrich_registered(
@@ -375,8 +357,11 @@ class Resolver:
 
     async def check_one(self, perm: Permutation) -> DomainResult:
         """Fully checks a single domain permutation variant against network signals."""
-        async with self._sem:
-            try:
+        try:
+            # Phase 1: fast DNS discovery holds the primary concurrency slot and
+            # releases it immediately so unregistered domains never queue behind
+            # slow HTTP/TLS/WHOIS probes on registered hits.
+            async with self._sem:
                 async with asyncio.TaskGroup() as tg:
                     t_ips = tg.create_task(self._resolve_a(perm.domain))
                     t_mx = tg.create_task(self._resolve_mx(perm.domain))
@@ -389,28 +374,53 @@ class Resolver:
                         _log.debug("ignoring hijacked answer for %s: %s", perm.domain, ips)
                         ips = []
 
-                resolves = bool(ips)
-                # A null MX proves somebody registered the name, but declares
-                # it handles no mail — it must not score as a phishing mailbox.
-                has_mx = any(exchange != NULL_MX for exchange in mx)
+            resolves = bool(ips)
+            # A null MX proves somebody registered the name, but declares
+            # it handles no mail — it must not score as a phishing mailbox.
+            has_mx = any(exchange != NULL_MX for exchange in mx)
+            is_registered = resolves or bool(mx)
 
-                has_ssl = False
-                ssl_issuer: str | None = None
-                ssl_cert_age_days: int | None = None
-                ssl_san_matches: bool | None = None
-                http_status: int | None = None
-                server_header: str | None = None
-                redirects_to: str | None = None
-                page_title: str | None = None
-                has_login_form = False
-                favicon_hash: int | None = None
-                favicon_matches_target = False
+            has_ssl = False
+            ssl_issuer: str | None = None
+            ssl_cert_age_days: int | None = None
+            ssl_san_matches: bool | None = None
+            http_status: int | None = None
+            server_header: str | None = None
+            redirects_to: str | None = None
+            page_title: str | None = None
+            has_login_form = False
+            favicon_hash: int | None = None
+            favicon_matches_target = False
+            ns_records: list[str] = []
+            created_at: datetime | None = None
+            age_days: int | None = None
+            dnsbl_listed = False
+            dnsbl_source: str | None = None
+            has_spf = False
+            spf_record: str | None = None
+            has_dmarc = False
+            dmarc_policy: str | None = None
+            is_mail_spoofable = False
 
-                if resolves and self._check_http:
-                    (
-                        (ssl_ok, issuer, cert_age, san_match),
-                        http_res,
-                    ) = await self._probe(perm.domain, ips)
+            # Phase 2: HTTP/TLS probing and post-registration enrichment are
+            # independent once registration is established, so run them together
+            # under their dedicated resource semaphores.
+            if is_registered:
+                t_probe = None
+
+                async def _guarded_probe() -> tuple[
+                    tuple[bool, str | None, int | None, bool | None], HTTPProbeResult
+                ]:
+                    async with self._http_sem:
+                        return await self._probe(perm.domain, ips)
+
+                async with asyncio.TaskGroup() as tg:
+                    if resolves and self._check_http:
+                        t_probe = tg.create_task(_guarded_probe())
+                    t_enrich = tg.create_task(self._enrich_registered(perm.domain, has_mx))
+
+                if t_probe is not None:
+                    (ssl_ok, issuer, cert_age, san_match), http_res = t_probe.result()
                     has_ssl = ssl_ok
                     ssl_issuer = issuer
                     ssl_cert_age_days = cert_age
@@ -424,67 +434,53 @@ class Resolver:
                     if favicon_hash is not None and self._target_favicon_hash is not None:
                         favicon_matches_target = favicon_hash == self._target_favicon_hash
 
-                is_registered = resolves or bool(mx) or has_ssl
+                (
+                    ns_records,
+                    created_at,
+                    age_days,
+                    dnsbl_listed,
+                    dnsbl_source,
+                    has_spf,
+                    spf_record,
+                    has_dmarc,
+                    dmarc_policy,
+                    is_mail_spoofable,
+                ) = t_enrich.result()
 
-                ns_records: list[str] = []
-                created_at: datetime | None = None
-                age_days: int | None = None
-                dnsbl_listed = False
-                dnsbl_source: str | None = None
-                has_spf = False
-                spf_record: str | None = None
-                has_dmarc = False
-                dmarc_policy: str | None = None
-                is_mail_spoofable = False
-
-                if is_registered:
-                    (
-                        ns_records,
-                        created_at,
-                        age_days,
-                        dnsbl_listed,
-                        dnsbl_source,
-                        has_spf,
-                        spf_record,
-                        has_dmarc,
-                        dmarc_policy,
-                        is_mail_spoofable,
-                    ) = await self._enrich_registered(perm.domain, has_mx)
-
-                return DomainResult(
-                    domain=perm.domain,
-                    kind=perm.kind,
-                    note=perm.note,
-                    resolves=resolves,
-                    ip_addresses=ips,
-                    has_mx=has_mx,
-                    mx_records=mx,
-                    has_ssl=has_ssl,
-                    ssl_issuer=ssl_issuer,
-                    ssl_cert_age_days=ssl_cert_age_days,
-                    ssl_san_matches=ssl_san_matches,
-                    http_status=http_status,
-                    server_header=server_header,
-                    redirects_to=redirects_to,
-                    page_title=page_title,
-                    ns_records=ns_records,
-                    created_at=created_at,
-                    age_days=age_days,
-                    dnsbl_listed=dnsbl_listed,
-                    dnsbl_source=dnsbl_source,
-                    has_spf=has_spf,
-                    spf_record=spf_record,
-                    has_dmarc=has_dmarc,
-                    dmarc_policy=dmarc_policy,
-                    is_mail_spoofable=is_mail_spoofable,
-                    favicon_hash=favicon_hash,
-                    favicon_matches_target=favicon_matches_target,
-                    has_login_form=has_login_form,
-                )
-            except Exception as exc:
-                self.probe_failures += 1
-                _log.debug("check_one failed for %s: %r", perm.domain, exc)
-                return DomainResult(domain=perm.domain, kind=perm.kind, note=perm.note)
+            return DomainResult(
+                domain=perm.domain,
+                kind=perm.kind,
+                note=perm.note,
+                resolves=resolves,
+                ip_addresses=ips,
+                has_mx=has_mx,
+                mx_records=mx,
+                has_ssl=has_ssl,
+                ssl_issuer=ssl_issuer,
+                ssl_cert_age_days=ssl_cert_age_days,
+                ssl_san_matches=ssl_san_matches,
+                http_status=http_status,
+                server_header=server_header,
+                redirects_to=redirects_to,
+                page_title=page_title,
+                ns_records=ns_records,
+                created_at=created_at,
+                age_days=age_days,
+                dnsbl_listed=dnsbl_listed,
+                dnsbl_source=dnsbl_source,
+                has_spf=has_spf,
+                spf_record=spf_record,
+                has_dmarc=has_dmarc,
+                dmarc_policy=dmarc_policy,
+                is_mail_spoofable=is_mail_spoofable,
+                favicon_hash=favicon_hash,
+                favicon_matches_target=favicon_matches_target,
+                has_login_form=has_login_form,
+            )
+        except Exception as exc:
+            self.probe_failures += 1
+            _log.debug("check_one failed for %s: %r", perm.domain, exc)
+            return DomainResult(domain=perm.domain, kind=perm.kind, note=perm.note)
 
 
 __all__ = [

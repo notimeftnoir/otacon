@@ -27,12 +27,18 @@ async def fetch_domain_age(
     whois_timeout: float = DEFAULT_WHOIS_TIMEOUT,
     rdap_sem: asyncio.Semaphore | None = None,
     whois_sem: asyncio.Semaphore | None = None,
+    rdap_tld_cache: dict[str, str] | None = None,
 ) -> tuple[datetime | None, int | None]:
     """Retrieves domain creation date via RDAP first, falling back to port 43 WHOIS."""
     created: datetime | None = None
     try:
         async with rdap_sem if rdap_sem is not None else contextlib.nullcontext():
-            created = await _fetch_rdap(domain, client=client, timeout=rdap_timeout)
+            if rdap_tld_cache is not None:
+                created = await _fetch_rdap(
+                    domain, client=client, timeout=rdap_timeout, tld_cache=rdap_tld_cache
+                )
+            else:
+                created = await _fetch_rdap(domain, client=client, timeout=rdap_timeout)
     except Exception as exc:
         _log.debug("RDAP query exception for %s: %r", domain, exc)
 
