@@ -50,9 +50,11 @@ the DNS engine (`pycares`) ships prebuilt wheels with `c-ares` built in.
 ## Quick start
 
 ```bash
-otacon scan example.com                   # full scan: DNS, MX, TLS, HTTP, WHOIS
+otacon scan example.com                   # full scan: DNS, MX, TLS, HTTP, WHOIS, ASN
 otacon scan example.com --no-http         # DNS only — roughly 3x faster
+otacon scan example.com --nameserver 1.1.1.1 --sarif results.sarif
 otacon scan example.com --fail-on high    # CI gate: exit 2 on high or critical
+otacon watch example.com --webhook https://hooks.slack.com/...  # stateful monitoring
 otacon generate example.com -o list.txt   # offline wordlist, no network traffic
 otacon                                    # guided interactive mode
 ```
@@ -67,8 +69,9 @@ everything else goes after it.
 | `2` | Threshold breached — at least one registered variant met it |
 | `3` | Nothing breached, but the scan could not verify that: DNS or probe failures reached the degraded threshold, DNSBL or CT results were incomplete, a reputation list refused to answer, or a domain could not be scanned |
 
-Reports are written with `--json`, `--md`, `--html` and `--csv`; pass as many as
-you like, since every format renders from the same in-memory report.
+Reports are written with `--json`, `--md`, `--html`, `--csv` and `--sarif`; pass as many as
+you like, since every format renders from the same in-memory report. Project defaults can live
+in `otacon.toml` (`--config`).
 
 ---
 
@@ -80,11 +83,12 @@ a faster or quieter scan.
 
 | Group | Signals |
 |---|---|
-| **Reachability** | A / AAAA records, HTTP status, redirect target, server header, NXDOMAIN-hijack canary |
+| **Reachability** | A / AAAA records, HTTP status, safe redirect chain (up to 3 SSRF-pinned hops), server header, NXDOMAIN-hijack canary |
 | **Mail** | MX records, SPF, DMARC policy — a lookalike with mail and no enforced DMARC is a ready-made sender |
 | **TLS** | Certificate issuer, age, and whether its SAN actually covers the host |
-| **Brand cloning** | Page title similarity to yours, and a favicon MurmurHash3 match (the Shodan/Censys hash) |
-| **Credential capture** | Password and auth inputs detected in the served page |
+| **Brand cloning** | Page title similarity, 64-bit HTML/DOM SimHash similarity, target asset hotlinking (`img`/`script`/`link`/`form`), and favicon MurmurHash3 match |
+| **Credential capture** | Password and auth inputs detected in the served page (including behind redirects) |
+| **Infrastructure & clustering** | Passive IP-to-ASN & org lookup via Team Cymru DNS, plus campaign clustering of lookalikes sharing public hosting IPs |
 | **Reputation** | Spamhaus DBL and SURBL listings, passively over DNS |
 | **Discovery** | Certificate Transparency logs, surfacing lookalikes already holding a certificate that no permutation rule would have guessed |
 | **Registration** | Creation date via RDAP over HTTPS, falling back to port 43 WHOIS |

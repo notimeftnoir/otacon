@@ -12,9 +12,13 @@ otacon scan example.com --all                 # include unregistered variants
 otacon scan example.com --concurrency 100     # crank concurrency (default 50)
 otacon scan example.com --exclude "alias.com,brand.io"
 otacon scan example.com --exclude-file allowed.txt
-otacon scan example.com --json r.json --html r.html --markdown r.md --csv r.csv
+otacon scan example.com --json r.json --html r.html --markdown r.md --csv r.csv --sarif r.sarif
+otacon scan example.com --nameserver 1.1.1.1,9.9.9.9
+otacon scan example.com --proxy http://127.0.0.1:8080
+otacon scan --config otacon.toml
 otacon scan example.com --fail-on high        # CI gate — exit 2 on high/critical
 otacon scan example.com --weights-file weights.json  # custom scoring weights
+otacon watch example.com --db history.db --webhook https://hooks.slack.com/services/...
 
 # Scan multiple domains (sequential)
 otacon scan github.com google.com example.com
@@ -61,6 +65,12 @@ the JSON on stdout clean and puts every degradation event in `debug.log`.
 | Flag | Default | Description |
 |---|---|---|
 | `--no-http` | off | Skip HTTP & TLS probing. DNS+MX+WHOIS only. Disables the `»` defensive flag. |
+| `--no-whois` | off | Skip RDAP / WHOIS registration-age lookups. |
+| `--no-dnsbl` | off | Skip passive Spamhaus DBL / SURBL reputation lookups. |
+| `--no-ct` | off | Skip Certificate Transparency discovery (`crt.sh` / Certspotter). |
+| `--no-asn` | off | Skip passive IP-to-ASN enrichment (Team Cymru DNS). |
+| `--nameserver`, `--dns` | system | Comma-separated IPv4/IPv6 DNS resolvers (e.g. `1.1.1.1,9.9.9.9`). |
+| `--proxy` | — | HTTP/HTTPS proxy URL for HTTP, RDAP, and CT requests (e.g. `http://127.0.0.1:8080`). |
 | `--all` | off | Show unregistered variants in the output. |
 | `-c`, `--concurrency` | `50` | Max concurrent DNS/HTTP checks. Raise carefully — your resolver may rate-limit. |
 | `-x`, `--exclude` | — | Comma-separated whitelist: `--exclude "alias.com,brand.io"` |
@@ -70,8 +80,10 @@ the JSON on stdout clean and puts every degradation event in `debug.log`.
 | `--markdown` / `--md` | — | Write a Markdown table ready to paste into a ticket. |
 | `--html` | — | Write a self-contained dark-theme HTML report. |
 | `--csv` | — | Write a CSV report of registered domains (spreadsheet-safe, CWE-1236 hardened). |
+| `--sarif` | — | Write a SARIF 2.1.0 report for GitHub Code Scanning and SIEM ingestion. |
 | `--fail-on` | — | `low` / `medium` / `high` / `critical` — exit `2` when any registered variant reaches this level. |
 | `-w`, `--weights-file` | — | Path to a JSON file overriding default scoring weights (see below). |
+| `-C`, `--config` | `./otacon.toml` | Path to a TOML project config file (auto-loaded from CWD if present). |
 
 <details>
 <summary><b>Custom scoring weights (<code>--weights-file</code>)</b></summary>
@@ -92,6 +104,41 @@ otacon scan example.com --weights-file weights.json
 
 </details>
 
+<details>
+<summary><b>Project configuration (<code>otacon.toml</code>)</b></summary>
+
+Place an `otacon.toml` in your working directory (or pass `--config path/to/otacon.toml`). CLI flags always override values from the file:
+
+```toml
+domains = ["example.com"]
+exclude = ["example-alias.com"]
+nameservers = ["1.1.1.1", "9.9.9.9"]
+keywords = ["sso", "okta", "intranet"]
+tlds = ["bank", "finance"]
+concurrency = 40
+# proxy = "http://127.0.0.1:8080"
+
+[checks]
+http = true
+whois = true
+dnsbl = true
+ct = true
+asn = true
+
+[ci]
+fail_on = "high"
+
+[notify]
+db = "otacon-history.db"
+webhook = "https://hooks.slack.com/services/T000/B000/XXXX"
+format = "auto" # auto | json | slack | discord | teams
+
+[scoring]
+points_mx = 30
+```
+
+</details>
+
 **`generate` options** (after `otacon generate`):
 
 | Flag | Default | Description |
@@ -100,6 +147,19 @@ otacon scan example.com --weights-file weights.json
 | `-o`, `--output` | — | Write the variants, one per line, to a file — a wordlist for `subfinder`, `nuclei`, `ffuf`, etc. |
 | `-x`, `--exclude` | — | Comma-separated whitelist, same syntax as `scan`. |
 | `--exclude-file` | — | Path to a whitelist file, one domain per line. |
+| `-C`, `--config` | `./otacon.toml` | Load custom `keywords`, `tlds`, and `exclude` entries from `otacon.toml`. |
+
+**`watch` options** (after `otacon watch`):
+
+| Flag | Default | Description |
+|---|---|---|
+| `--db` | `otacon-history.db` | SQLite database storing previous scan snapshots per domain. |
+| `--webhook` | — | Webhook URL (Slack, Discord, Teams, or generic JSON) notified only on changes. |
+| `--webhook-format` | `auto` | Payload format: `auto`, `json`, `slack`, `discord`, or `teams`. |
+| `--min-risk` | `low` | Minimum risk level required to trigger webhook alerts and `--fail-on-threats`. |
+| `--alert-on-baseline` | off | Alert even on the very first baseline scan for a target. |
+| `--interval` | `0` | Seconds between watch cycles (`0` = single run for cron/CI). |
+| `--fail-on-threats` | off | Exit `2` on alertable changes, or `3` if a scan was degraded. |
 
 ### Exit codes (for CI gating)
 
@@ -116,11 +176,12 @@ otacon scan example.com --weights-file weights.json
 
 ## Modes
 
-Otacon has three subcommands plus an interactive guided mode:
+Otacon has four subcommands plus an interactive guided mode:
 
 | Mode | Network? | Use when |
 |---|---|---|
 | `scan` | yes | One-shot audit. Most common. |
+| `watch` | yes | Stateful monitoring backed by SQLite history with diffing and Slack/Discord/Teams/JSON webhook alerts. |
 | `generate` | **no** | Offline wordlist generation. Useful for feeding into external tooling (`subfinder`, `nuclei`, etc.) or sanity-checking what Otacon *would* check. |
 | `diff` | **no** | Compare two saved JSON reports to see what changed between scans. |
 | *(no subcommand)* | yes | **Interactive mode** — guided prompts, then a post-scan action loop (open in browser, WHOIS, rescan, allow-list). |

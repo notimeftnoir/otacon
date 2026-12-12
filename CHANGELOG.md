@@ -32,6 +32,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Project configuration (`otacon.toml`)** via `--config` / `-C` (auto-loaded
+  from CWD when present, using stdlib `tomllib`): configure `domains`, `exclude`,
+  `nameservers`, custom combosquat `keywords` and `tlds`, `concurrency`, `proxy`,
+  `[checks]`, `[ci]`, `[notify]`, and `[scoring]`.
+- **Custom DNS resolvers (`--nameserver` / `--dns`)** and **HTTP/HTTPS proxy
+  support (`--proxy`)** across HTTP probing, RDAP, CT discovery, and webhooks.
+- **Safe HTTP redirect chains (up to 3 hops)** with per-hop SSRF IP pinning,
+  loop detection, and early stop on the protected target domain (catching
+  multi-hop defensive redirects without scraping the brand itself).
+- **64-bit HTML/DOM SimHash fingerprinting (`content_similarity`)** and **brand
+  asset hotlinking detection (`hotlinks_target`)** for catching cloned pages and
+  phishing kits loading assets directly from the target domain.
+- **Passive IP-to-ASN enrichment** via Team Cymru DNS (`--no-asn` to disable)
+  and **infrastructure campaign clustering (`cluster_id` / `ScanReport.clusters`)**
+  grouping active lookalikes sharing public hosting IPs.
+- **SARIF 2.1.0 exporter (`--sarif`)** for GitHub Code Scanning and SIEM/SOAR
+  ingestion, plus **extended `otacon diff`** tracking NS, ASN, SSL issuer, HTTP
+  status, redirect, page title, and brand-hotlink changes.
+- **Stateful monitoring (`otacon watch`)** backed by a local SQLite history
+  store (`ScanHistoryStore`) with change-only alerting to Slack, Discord,
+  Microsoft Teams, or generic JSON webhooks.
 - Shared report-summary calculations and safe CLI output handling, so risk
   counts and file-writing behavior stay consistent across commands and reports.
 - Clear incomplete-scan details across console, HTML and Markdown reports when
@@ -43,6 +64,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Security
 
+- Hardened `is_sinkhole()` and `is_parked()` classifiers against evasion and
+  false positives: matched nameservers on domain/label boundaries instead of
+  substrings (preventing e.g. `ns1.concert.pl` matching `cert.pl` or
+  `ns1.jordan.com` matching `dan.com`), matched exact parking IPs strictly
+  instead of loose prefixes (`52.58.78.16` vs `52.58.78.160`), and prevented
+  attacker-controlled `<title>` values from neutralizing domains with active
+  phishing/MX/DNSBL/hotlink signals.
 - Hardened HTTP, RDAP, CT, Markdown, triage, path validation, and scoring
   configuration: restricted favicon URLs to standard web ports/host/scheme,
   validated HTTPS-only RDAP redirects with size caps, capped CT log responses,
@@ -53,6 +81,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `otacon diff` now indexes registered domains (so newly registered and expired
+  variants from full JSON reports appear in `new_domains` / `dropped_domains`)
+  and compares `risk_score` whenever both scans used identical `ScanOptions`
+  (not only default all-enabled scans).
+- CLI `scan`, `generate`, interactive prompts, `ct_logs`, `Resolver`, and
+  `is_defensive()` now accept Unicode IDN targets (e.g. `bücher.de`, `żółć.pl`),
+  and `idn_squats()` preserves non-ASCII homoglyphs in multi-label subdomains.
+- Fixed mixed naive/aware `datetime` comparison in WHOIS parsing, preserved
+  external `asyncio.CancelledError` propagation in `probe_http()`, treated SURBL
+  `127.0.0.1` query blocks as `refused=True`, forwarded `timeout` to standalone
+  RDAP clients without consuming redirect slots on 429 retries, removed double
+  HTML entity unescaping on titles, eliminated `Cert Age: Noned` in takedown
+  notices, prevented CSS filter ID collisions in `aggregate_html()`, and aligned
+  console age coloring with dynamic thresholds.
 - DNS queries that time out are retried (3 tries) instead of failing on the
   first dropped packet. Home routers and VPN resolvers drop UDP under a scan's
   burst; on such a resolver a `-c 50` scan lost half its lookups and came out
