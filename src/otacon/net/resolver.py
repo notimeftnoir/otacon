@@ -34,6 +34,17 @@ from .whois import fetch_domain_age
 _log = logging.getLogger("otacon.net.resolver")
 
 DEFAULT_CONCURRENCY = 50
+# Cap simultaneous UDP DNS queries so a -c 50 burst (A + AAAA + MX) does not
+# overwhelm home routers or VPN DNS forwarders and trigger cascading timeouts.
+_MAX_DNS_CONCURRENCY = 32
+# RDAP runs over a shared HTTPS pool and tolerates higher concurrency than
+# rate-limited port-43 WHOIS servers.
+_RDAP_CONCURRENCY = 16
+_WHOIS_CONCURRENCY = 4
+# Adaptive EDNS thresholds: switch straight to plain DNS after repeated EDNS
+# drops, and stop doubling timeouts after consecutive total-network timeouts.
+_EDNS_SWITCH_THRESHOLD = 3
+_DOUBLE_TIMEOUT_CIRCUIT = 5
 # HTTP + HTTPS raced, plus one favicon fetch on a 2xx.
 _CONNECTIONS_PER_PROBE = 3
 _DNS_TIMEOUT = 3.0
@@ -62,14 +73,19 @@ class Resolver:
     ) -> None:
         self._concurrency = concurrency
         self._sem = asyncio.Semaphore(concurrency)
+        self._dns_sem = asyncio.Semaphore(min(concurrency, _MAX_DNS_CONCURRENCY))
         self._tls_sem = asyncio.Semaphore(concurrency)
-        self._whois_sem = asyncio.Semaphore(4)
+        self._rdap_sem = asyncio.Semaphore(_RDAP_CONCURRENCY)
+        self._whois_sem = asyncio.Semaphore(_WHOIS_CONCURRENCY)
         self._dns = aiodns.DNSResolver(timeout=_DNS_TIMEOUT, tries=_DNS_TRIES)
         # Same resolver without EDNS0 (flags=0), asked only after a timeout.
         # Some home routers silently drop EDNS queries for certain names
         # (example.com A: 0/5 with EDNS, 5/5 without) while answering plain
         # ones, so the scan read as degraded on a network that works.
         self._dns_no_edns = aiodns.DNSResolver(timeout=_DNS_TIMEOUT, tries=_DNS_TRIES, flags=0)
+        self._prefer_no_edns = False
+        self._edns_fallback_wins = 0
+        self._consecutive_double_timeouts = 0
         self._check_http = check_http
         self._check_whois = check_whois
         self._enable_dnsbl = check_dnsbl
@@ -160,23 +176,47 @@ class Resolver:
         TXT shows up in ``ScanReport.degraded`` just like one failing on A.
         """
         self.dns_queries += 1
-        try:
+        primary = self._dns_no_edns if self._prefer_no_edns else self._dns
+        async with self._dns_sem:
             try:
-                async with asyncio.timeout(_DNS_DEADLINE):
-                    return await _query_dns(self._dns, domain, rtype)
+                try:
+                    async with asyncio.timeout(_DNS_DEADLINE):
+                        records = await _query_dns(primary, domain, rtype)
+                    self._consecutive_double_timeouts = 0
+                    return records
+                except Exception as exc:
+                    if not is_timeout(exc):
+                        self._consecutive_double_timeouts = 0
+                        raise
+                    if (
+                        self._prefer_no_edns
+                        or self._consecutive_double_timeouts >= _DOUBLE_TIMEOUT_CIRCUIT
+                    ):
+                        raise
+                    _log.debug("%s lookup timed out for %s, retrying without EDNS", rtype, domain)
+                    try:
+                        async with asyncio.timeout(_DNS_DEADLINE):
+                            records = await _query_dns(self._dns_no_edns, domain, rtype)
+                        self._consecutive_double_timeouts = 0
+                        self._edns_fallback_wins += 1
+                        if self._edns_fallback_wins >= _EDNS_SWITCH_THRESHOLD:
+                            self._prefer_no_edns = True
+                        return records
+                    except Exception as retry_exc:
+                        if is_timeout(retry_exc):
+                            self._consecutive_double_timeouts += 1
+                        else:
+                            self._consecutive_double_timeouts = 0
+                            if is_negative_answer(retry_exc):
+                                self._edns_fallback_wins += 1
+                                if self._edns_fallback_wins >= _EDNS_SWITCH_THRESHOLD:
+                                    self._prefer_no_edns = True
+                        raise
             except Exception as exc:
-                if not is_timeout(exc):
-                    raise
-                # ponytail: doubles the wait on a dead network; skip the retry
-                # after N straight no-EDNS timeouts if that ever hurts.
-                _log.debug("%s lookup timed out for %s, retrying without EDNS", rtype, domain)
-                async with asyncio.timeout(_DNS_DEADLINE):
-                    return await _query_dns(self._dns_no_edns, domain, rtype)
-        except Exception as exc:
-            if not is_negative_answer(exc):
-                self.dns_failures += 1
-            _log.debug("%s lookup failed for %s: %r", rtype, domain, exc)
-            return []
+                if not is_negative_answer(exc):
+                    self.dns_failures += 1
+                _log.debug("%s lookup failed for %s: %r", rtype, domain, exc)
+                return []
 
     async def _query_ips(self, domain: str, rtype: Literal["A", "AAAA"]) -> list[str]:
         return [r.host for r in await self._query(domain, rtype)]
@@ -221,7 +261,9 @@ class Resolver:
         return [_strip_unsafe_chars(r.host).lower() for r in await self._query(domain, "NS")]
 
     async def _check_dnsbl(self, domain: str) -> tuple[bool, str | None]:
-        listed, source, refused = await check_dnsbl(domain, self._dns, timeout=_DNS_TIMEOUT)
+        dns_client = self._dns_no_edns if self._prefer_no_edns else self._dns
+        async with self._dns_sem:
+            listed, source, refused = await check_dnsbl(domain, dns_client, timeout=_DNS_TIMEOUT)
         if refused:
             # Sticky for the whole scan: one refusal means the list is not
             # answering this host, so the report must not read as a clean bill.
@@ -272,8 +314,12 @@ class Resolver:
         return t_ssl.result(), t_http.result()
 
     async def _fetch_whois(self, domain: str) -> tuple[datetime | None, int | None]:
-        async with self._whois_sem:
-            return await fetch_domain_age(domain, client=self._rdap)
+        return await fetch_domain_age(
+            domain,
+            client=self._rdap,
+            rdap_sem=self._rdap_sem,
+            whois_sem=self._whois_sem,
+        )
 
     async def _enrich_registered(
         self, domain: str, has_mx: bool

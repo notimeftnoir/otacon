@@ -173,7 +173,7 @@ async def test_whois_lookups_share_one_rdap_client():
     """Every RDAP lookup reuses the scan's client — one TLS session, not one per domain."""
     clients = []
 
-    async def mock_fetch(domain: str, client=None):
+    async def mock_fetch(domain: str, client=None, **_kwargs):
         clients.append(client)
         return None, None
 

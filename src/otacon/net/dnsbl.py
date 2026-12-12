@@ -31,15 +31,10 @@ _SPAMHAUS_CATEGORIES: dict[str, str] = {
 _REFUSAL_PREFIX = "127.255.255."
 
 
-async def check_dnsbl(
-    domain: str, dns_resolver: Any, timeout: float = 3.0
+async def _check_spamhaus(
+    domain: str, dns_resolver: Any, timeout: float
 ) -> tuple[bool, str | None, bool]:
-    """Queries Spamhaus DBL and SURBL for *domain*.
-
-    Returns (listed, source, refused). ``refused`` is True when a list declined
-    to answer, which is not the same as the domain being clean.
-    """
-    refused = False
+    """Queries Spamhaus DBL for *domain*."""
     dbl_query = f"{domain}.dbl.spamhaus.org"
     try:
         async with asyncio.timeout(timeout):
@@ -53,13 +48,18 @@ async def check_dnsbl(
                     domain,
                     ip,
                 )
-                refused = True
-                break
+                return False, None, True
             if ip.startswith("127.0.1."):
                 return True, _SPAMHAUS_CATEGORIES.get(ip, "Spamhaus DBL (listed)"), False
     except Exception as exc:
         _log.debug("DBL lookup failed for %s: %r", domain, exc)
+    return False, None, False
 
+
+async def _check_surbl(
+    domain: str, dns_resolver: Any, timeout: float
+) -> tuple[bool, str | None, bool]:
+    """Queries SURBL multi-list for *domain*."""
     surbl_query = f"{domain}.multi.surbl.org"
     try:
         async with asyncio.timeout(timeout):
@@ -68,13 +68,34 @@ async def check_dnsbl(
             ip = getattr(r, "host", str(r))
             if ip.startswith(_REFUSAL_PREFIX):
                 _log.warning("SURBL declined the query for %s (%s)", domain, ip)
-                refused = True
-                break
+                return False, None, True
             if ip.startswith("127.0.0.") and ip not in ("127.0.0.1", "127.0.0.254", "127.0.0.255"):
-                return True, "SURBL (listed)", refused
+                return True, "SURBL (listed)", False
     except Exception as exc:
         _log.debug("SURBL lookup failed for %s: %r", domain, exc)
+    return False, None, False
 
+
+async def check_dnsbl(
+    domain: str, dns_resolver: Any, timeout: float = 3.0
+) -> tuple[bool, str | None, bool]:
+    """Queries Spamhaus DBL and SURBL concurrently for *domain*.
+
+    Returns (listed, source, refused). ``refused`` is True when a list declined
+    to answer, which is not the same as the domain being clean.
+    """
+    (
+        (dbl_listed, dbl_src, dbl_refused),
+        (surbl_listed, surbl_src, surbl_refused),
+    ) = await asyncio.gather(
+        _check_spamhaus(domain, dns_resolver, timeout),
+        _check_surbl(domain, dns_resolver, timeout),
+    )
+    refused = dbl_refused or surbl_refused
+    if dbl_listed:
+        return True, dbl_src, refused
+    if surbl_listed:
+        return True, surbl_src, refused
     return False, None, refused
 
 

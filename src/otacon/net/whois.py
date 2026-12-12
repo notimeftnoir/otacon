@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 from datetime import UTC, datetime
 from typing import Any
@@ -24,18 +25,22 @@ async def fetch_domain_age(
     client: httpx.AsyncClient | None = None,
     rdap_timeout: float = DEFAULT_RDAP_TIMEOUT,
     whois_timeout: float = DEFAULT_WHOIS_TIMEOUT,
+    rdap_sem: asyncio.Semaphore | None = None,
+    whois_sem: asyncio.Semaphore | None = None,
 ) -> tuple[datetime | None, int | None]:
     """Retrieves domain creation date via RDAP first, falling back to port 43 WHOIS."""
     created: datetime | None = None
     try:
-        created = await _fetch_rdap(domain, client=client, timeout=rdap_timeout)
+        async with rdap_sem if rdap_sem is not None else contextlib.nullcontext():
+            created = await _fetch_rdap(domain, client=client, timeout=rdap_timeout)
     except Exception as exc:
         _log.debug("RDAP query exception for %s: %r", domain, exc)
 
     if created is None:
         try:
-            async with asyncio.timeout(whois_timeout):
-                _, parsed = await asyncwhois.aio_whois(domain)
+            async with whois_sem if whois_sem is not None else contextlib.nullcontext():
+                async with asyncio.timeout(whois_timeout):
+                    _, parsed = await asyncwhois.aio_whois(domain)
             raw_created: Any = parsed.get("created")
             if isinstance(raw_created, list):
                 candidates = [d for d in raw_created if isinstance(d, datetime)]

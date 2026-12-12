@@ -11,10 +11,8 @@ import httpx
 
 from .content import (
     _MAX_BODY_BYTES,
-    _parse_title,
     _strip_unsafe_chars,
-    detect_login_form,
-    extract_favicon_url,
+    analyze_html,
     shodan_favicon_hash,
 )
 
@@ -126,9 +124,7 @@ async def probe_http(
             fav_hash: int | None = None
             if 200 <= resp.status_code < 300:
                 body = await read_capped_body(resp)
-                title = _parse_title(body)
-                has_login = detect_login_form(body)
-                fav_url = extract_favicon_url(f"{scheme}://{domain}", body)
+                title, has_login, fav_url = analyze_html(f"{scheme}://{domain}", body)
                 fav_hash = await _fetch_favicon(scheme, fav_url)
             return HTTPProbeResult(resp.status_code, server, location, title, has_login, fav_hash)
 
@@ -169,6 +165,10 @@ async def probe_http(
             async with asyncio.timeout(grace):
                 return await https_task
         except _PROBE_ERRORS:
+            if not https_task.done():
+                https_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await https_task
             return http_task.result()
     if not isinstance(http_exc, _PROBE_ERRORS):
         https_task.cancel()

@@ -75,6 +75,25 @@ class _SafeHeadParser(HTMLParser):
             self.title_parts.append(data)
 
 
+def analyze_html(base_url: str, html_body: str) -> tuple[str | None, bool, str]:
+    """Parses HTML once to extract (page_title, has_login_form, favicon_url)."""
+    default_favicon = str(urljoin(base_url, "/favicon.ico"))
+    if not html_body:
+        return None, False, default_favicon
+    parser = _SafeHeadParser()
+    try:
+        parser.feed(html_body[:_MAX_BODY_BYTES])
+    except Exception:
+        return None, False, default_favicon
+    raw_title = "".join(parser.title_parts).strip()
+    title: str | None = None
+    if raw_title:
+        cleaned = _strip_unsafe_chars(html.unescape(" ".join(raw_title.split())))
+        title = cleaned[:_TITLE_MAX] if cleaned else None
+    fav_url = str(urljoin(base_url, parser.favicon_url)) if parser.favicon_url else default_favicon
+    return title, parser.has_login_form, fav_url
+
+
 def _parse_title(body: str) -> str | None:
     """Extracts, cleans, and bounds <title> text from an HTML snippet."""
     if not body:
@@ -175,6 +194,7 @@ __all__ = [
     "_SafeHeadParser",
     "_parse_title",
     "_strip_unsafe_chars",
+    "analyze_html",
     "detect_login_form",
     "extract_favicon_url",
     "mmh3_32",

@@ -122,40 +122,48 @@ async def run_scan(
             )
         )
 
-        if check_ct and hasattr(resolver, "fetch_ct_domains"):
-            try:
-                ct_domains = await resolver.fetch_ct_domains()
-                existing = {p.domain for p in perms}
-                # fetch_ct_domains already drops the target's own infrastructure.
-                for d in sorted(ct_domains):
-                    if d not in existing and (exclude is None or d not in exclude):
-                        perms.append(
-                            Permutation(
-                                domain=d,
-                                kind=PermutationType.CT_LOG,
-                                note="observed in Certificate Transparency logs",
-                            )
-                        )
-                if progress is not None and task_id is not None:
-                    progress.update(task_id, total=len(perms))
-            except Exception as exc:
-                _log.debug("CT log lookup failed: %r", exc)
-
         async with asyncio.TaskGroup() as tg:
-            for perm in perms:
 
-                async def _worker(p: Permutation = perm) -> None:
-                    raw_result = await resolver.check_one(p)
-                    scored = score(raw_result, target, weights, resolver.target_title)
-                    results.append(scored)
-                    if scored.is_registered:
-                        hits.append(scored)
-                        if live is not None and progress is not None:
-                            live.update(Group(progress, build_live_table(hits, target, _LIVE_ROWS)))
-                    if progress is not None and task_id is not None:
-                        progress.update(task_id, advance=1, tally=_tally(hits))
+            async def _worker(p: Permutation) -> None:
+                raw_result = await resolver.check_one(p)
+                scored = score(raw_result, target, weights, resolver.target_title)
+                results.append(scored)
+                if scored.is_registered:
+                    hits.append(scored)
+                    if live is not None and progress is not None:
+                        live.update(Group(progress, build_live_table(hits, target, _LIVE_ROWS)))
+                if progress is not None and task_id is not None:
+                    progress.update(task_id, advance=1, tally=_tally(hits))
 
-                tg.create_task(_worker())
+            async def _discover_ct() -> None:
+                try:
+                    ct_domains = await resolver.fetch_ct_domains()
+                    existing = {p.domain for p in perms}
+                    added: list[Permutation] = []
+                    # fetch_ct_domains already drops the target's own infrastructure.
+                    for d in sorted(ct_domains):
+                        if d not in existing and (exclude is None or d not in exclude):
+                            added.append(
+                                Permutation(
+                                    domain=d,
+                                    kind=PermutationType.CT_LOG,
+                                    note="observed in Certificate Transparency logs",
+                                )
+                            )
+                    if added:
+                        perms.extend(added)
+                        if progress is not None and task_id is not None:
+                            progress.update(task_id, total=len(perms))
+                        for ct_perm in added:
+                            tg.create_task(_worker(ct_perm))
+                except Exception as exc:
+                    _log.debug("CT log lookup failed: %r", exc)
+
+            if check_ct and hasattr(resolver, "fetch_ct_domains"):
+                tg.create_task(_discover_ct())
+
+            for perm in list(perms):
+                tg.create_task(_worker(perm))
 
         hijack_detected = resolver.dns_hijack_detected
         # getattr: a test double standing in for Resolver need not carry counters.

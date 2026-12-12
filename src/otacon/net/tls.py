@@ -17,6 +17,7 @@ from .content import _strip_unsafe_chars
 
 HTTPS_PORT = 443
 DEFAULT_TLS_TIMEOUT = 4.0
+_TLS_CLOSE_TIMEOUT = 0.5
 
 
 def _san_covers_host(host: str, name: str) -> bool:
@@ -101,8 +102,12 @@ async def probe_ssl(
                 issuer_cn, age_days, san_matches = inspect_cert(ssl_obj, domain)
             finally:
                 writer.close()
-                with contextlib.suppress(OSError, ssl.SSLError):
-                    await writer.wait_closed()
+                # Peers that ignore TLS close_notify otherwise stall wait_closed()
+                # for Python's 30-second SSL shutdown timeout after we already
+                # inspected the certificate.
+                with contextlib.suppress(TimeoutError, OSError, ssl.SSLError):
+                    async with asyncio.timeout(_TLS_CLOSE_TIMEOUT):
+                        await writer.wait_closed()
             return True, issuer_cn, age_days, san_matches
         except (TimeoutError, OSError, ssl.SSLError, UnicodeError):
             return False, None, None, None
