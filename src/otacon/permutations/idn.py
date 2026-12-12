@@ -25,7 +25,7 @@ def idn_squats(homoglyph_variants: set[str]) -> set[str]:
         if variant.isascii():
             continue
         ace = to_ace(variant)
-        if ace and ace.startswith("xn--"):
+        if ace and any(label.startswith("xn--") for label in ace.split(".")):
             out.add(ace)
     return out
 

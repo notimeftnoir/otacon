@@ -7,6 +7,7 @@ from collections.abc import Iterable
 
 from ..core.models import DomainResult
 from ..core.types import RiskLevel
+from ..net.content import simhash_similarity
 from .classifiers import is_defensive, is_parked, is_sinkhole
 from .config import ScoringWeights
 
@@ -168,11 +169,32 @@ def _title_points(
     return 0, rounded_sim
 
 
+_SIMHASH_CLONE_THRESHOLD = 0.85
+
+
+def _content_points(
+    result: DomainResult,
+    reasons: list[str],
+    weights: ScoringWeights,
+    parked: bool,
+    target_simhash: int | None = None,
+) -> tuple[int, float | None]:
+    if target_simhash is None or result.html_simhash is None:
+        return 0, None
+    sim = simhash_similarity(target_simhash, result.html_simhash)
+    if sim >= _SIMHASH_CLONE_THRESHOLD and not parked:
+        pts = weights.points_cloned_content
+        reasons.append(f"cloned page content / DOM structure (similarity: {sim:.2f}) (+{pts})")
+        return pts, sim
+    return 0, sim
+
+
 def score(
     result: DomainResult,
     target: str = "",
     weights: ScoringWeights | None = None,
     target_title: str | None = None,
+    target_simhash: int | None = None,
 ) -> DomainResult:
     """Computes risk_score, risk_level, reasons, and classification flags immutably."""
     if not result.is_registered:
@@ -224,10 +246,19 @@ def score(
     title_pts, title_sim = _title_points(result, reasons, weights, target_title)
     points += title_pts
 
+    content_pts, content_sim = _content_points(result, reasons, weights, parked, target_simhash)
+    points += content_pts
+
     if result.favicon_matches_target:
         points += weights.points_cloned_favicon
         reasons.append(
             f"favicon matches target — cloned visual brand (+{weights.points_cloned_favicon})"
+        )
+
+    if result.hotlinks_target and not parked:
+        points += weights.points_hotlinked_assets
+        reasons.append(
+            f"hotlinks brand assets from target domain (+{weights.points_hotlinked_assets})"
         )
 
     if result.has_login_form and not parked:
@@ -260,6 +291,7 @@ def score(
             "is_parked": parked,
             "is_likely_defensive": defensive,
             "title_similarity": title_sim,
+            "content_similarity": content_sim,
         }
     )
 

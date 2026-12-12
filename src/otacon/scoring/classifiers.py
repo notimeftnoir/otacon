@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from ..core.models import DomainResult
+from ..permutations.idn import to_ace
 from ..utils.validate import parse_redirect
 
 _PARKING_TITLES = {
@@ -86,18 +87,49 @@ _SINKHOLE_TITLES = {
 _SINKHOLE_IPS = {"127.0.0.1", "0.0.0.0"}  # nosec B104  # noqa: S104
 
 
+def _ns_matches(ns: str, patterns: set[str]) -> bool:
+    """Matches a nameserver against domain-suffix or label-boundary patterns."""
+    ns_clean = ns.lower().rstrip(".")
+    labels = ns_clean.split(".")
+    for sig in patterns:
+        if "." in sig:
+            if ns_clean == sig or ns_clean.endswith("." + sig):
+                return True
+        elif any(
+            lbl == sig or lbl.startswith(sig + "-") or lbl.endswith("-" + sig) for lbl in labels
+        ):
+            return True
+    return False
+
+
+def _ip_matches_parking(ip: str) -> bool:
+    """Matches an IP against exact parking hosts or dot-terminated prefixes."""
+    return any(
+        ip.startswith(entry) if entry.endswith(".") else ip == entry for entry in _PARKING_IPS
+    )
+
+
 def is_sinkhole(result: DomainResult) -> bool:
     """Returns True if the domain resolves to known sinkhole or seizure indicators."""
-    title = (result.page_title or "").lower()
-    if any(sig in title for sig in _SINKHOLE_TITLES):
-        return True
-
     for ns in result.ns_records:
-        ns_lower = ns.lower()
-        if any(sig in ns_lower for sig in _SINKHOLE_NAMESERVERS):
+        if _ns_matches(ns, _SINKHOLE_NAMESERVERS):
             return True
 
-    return any(ip in _SINKHOLE_IPS for ip in result.ip_addresses)
+    if any(ip in _SINKHOLE_IPS for ip in result.ip_addresses):
+        return True
+
+    # Remote HTML <title> is attacker-controlled, so never let a title alone
+    # neutralize a domain that exhibits active phishing or threat indicators.
+    if (
+        result.has_login_form
+        or result.favicon_matches_target
+        or result.has_mx
+        or result.dnsbl_listed
+    ):
+        return False
+
+    title = (result.page_title or "").lower()
+    return any(sig in title for sig in _SINKHOLE_TITLES)
 
 
 def is_parked(result: DomainResult) -> bool:
@@ -105,19 +137,23 @@ def is_parked(result: DomainResult) -> bool:
     if result.is_sinkhole:
         return False
 
-    title = (result.page_title or "").lower()
-    server = (result.server_header or "").lower()
-    if any(sig in title for sig in _PARKING_TITLES) or any(
-        sig in server for sig in _PARKING_SERVERS
-    ):
-        return True
-
     for ns in result.ns_records:
-        ns_lower = ns.lower()
-        if any(sig in ns_lower for sig in _PARKING_NAMESERVERS):
+        if _ns_matches(ns, _PARKING_NAMESERVERS):
             return True
 
-    return any(any(ip.startswith(prefix) for prefix in _PARKING_IPS) for ip in result.ip_addresses)
+    if any(_ip_matches_parking(ip) for ip in result.ip_addresses):
+        return True
+
+    # Do not let attacker-controlled HTTP headers/titles downgrade a page that
+    # already shows active credential-harvesting or brand-cloning indicators.
+    if result.has_login_form or result.favicon_matches_target or result.hotlinks_target:
+        return False
+
+    title = (result.page_title or "").lower()
+    server = (result.server_header or "").lower()
+    return any(sig in title for sig in _PARKING_TITLES) or any(
+        sig in server for sig in _PARKING_SERVERS
+    )
 
 
 def is_defensive(result: DomainResult, target: str) -> bool:
@@ -130,8 +166,10 @@ def is_defensive(result: DomainResult, target: str) -> bool:
     if parsed is None:
         return False
     host, _scheme = parsed
-    canonical = target.lower().rstrip(".")
-    return bool(host and (host == canonical or host.endswith("." + canonical)))
+    canonical_raw = target.lower().rstrip(".")
+    canonical = to_ace(canonical_raw) or canonical_raw
+    host_ace = to_ace(host) or host
+    return bool(host_ace and (host_ace == canonical or host_ace.endswith("." + canonical)))
 
 
 __all__ = [

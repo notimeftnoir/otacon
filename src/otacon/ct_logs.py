@@ -22,6 +22,7 @@ from typing import Any
 import httpx
 
 from .net.http import USER_AGENT, read_capped_bytes
+from .permutations.idn import to_ace
 from .permutations.rules import split_domain
 from .utils.validate import is_valid_domain, normalize_domain
 
@@ -173,6 +174,7 @@ async def fetch_ct_domains(
     timeout: float = 10.0,
     client: httpx.AsyncClient | None = None,
     on_failure: Callable[[str], None] | None = None,
+    proxy: str | None = None,
 ) -> set[str]:
     """Lookalike domains of *target* seen in Certificate Transparency logs.
 
@@ -180,7 +182,8 @@ async def fetch_ct_domains(
     own infrastructure. Degrades to an empty set on any remote failure so a
     scan never stalls on a third-party service.
     """
-    domain = normalize_domain(target)
+    cleaned = normalize_domain(target)
+    domain = to_ace(cleaned) or cleaned
     if not is_valid_domain(domain):
         return set()
     label = split_domain(domain)[0].rsplit(".", 1)[-1]
@@ -189,7 +192,11 @@ async def fetch_ct_domains(
         return set()
 
     owns_client = client is None
-    http = client or httpx.AsyncClient(timeout=timeout, headers={"User-Agent": USER_AGENT})
+    http = client or httpx.AsyncClient(
+        timeout=timeout,
+        headers={"User-Agent": USER_AGENT},
+        proxy=proxy,
+    )
     operation_error: BaseException | None = None
     try:
         try:

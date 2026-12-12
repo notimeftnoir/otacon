@@ -32,8 +32,9 @@ def build_takedown_notice(result: DomainResult, target: str) -> str:
 
     ips_str = ", ".join(r.ip_addresses) if r.ip_addresses else "N/A"
     mx_str = ", ".join(_defang(mx) for mx in r.mx_records) if r.has_mx else "None detected"
+    cert_age = f"{r.ssl_cert_age_days}d" if r.ssl_cert_age_days is not None else "Unknown"
     ssl_str = (
-        f"Active (Issuer: {r.ssl_issuer or 'Unknown'}, Cert Age: {r.ssl_cert_age_days}d)"
+        f"Active (Issuer: {r.ssl_issuer or 'Unknown'}, Cert Age: {cert_age})"
         if r.has_ssl
         else "No active certificate"
     )

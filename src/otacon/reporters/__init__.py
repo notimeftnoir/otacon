@@ -21,6 +21,7 @@ from .console import (
 from .csv import to_csv
 from .json import aggregate_json, to_json
 from .markdown import _verdict_banner_md, to_markdown
+from .sarif import aggregate_sarif, to_sarif
 
 __all__ = [
     "_age_cell",
@@ -36,10 +37,12 @@ __all__ = [
     "_verdict_card",
     "_why",
     "aggregate_json",
+    "aggregate_sarif",
     "build_live_table",
     "render_aggregate_summary",
     "render_table",
     "to_csv",
     "to_json",
     "to_markdown",
+    "to_sarif",
 ]

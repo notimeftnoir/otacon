@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterable
+
 # Adjacency tables for QWERTY, QWERTZ, AZERTY keyboard layouts
 _QWERTY_ADJACENT: dict[str, str] = {
     "q": "was",
@@ -279,13 +281,22 @@ def rule_homoglyphs(label: str) -> set[str]:
     return out
 
 
-def rule_combos(label: str, tld: str = "") -> set[str]:
+def rule_combos(
+    label: str,
+    tld: str = "",
+    extra_keywords: Iterable[str] | None = None,
+) -> set[str]:
     """Appends security and bait keywords with and without hyphens."""
     out: set[str] = set()
     keywords = list(_COMBO_KEYWORDS)
     tld_key = tld.split(".")[-1].lower() if tld else ""
     if tld_key in _REGIONAL_COMBO_KEYWORDS:
         keywords.extend(_REGIONAL_COMBO_KEYWORDS[tld_key])
+    if extra_keywords:
+        for kw in extra_keywords:
+            cleaned = kw.strip().lower()
+            if cleaned and cleaned not in keywords:
+                keywords.append(cleaned)
     for kw in keywords:
         out.add(f"{label}-{kw}")
         out.add(f"{label}{kw}")
