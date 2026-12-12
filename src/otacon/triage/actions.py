@@ -178,14 +178,16 @@ def _handle_open(ctx: _ActionContext) -> str:
         f"(risk: {ctx.selected.risk_level.value}). Opening in your browser may expose "
         f"you to fingerprinting, tracking, or malicious content.[/warn]"
     )
-    ctx.console.print(f"[muted]Safe defanged IOC:[/muted] [value]hxxps://{defanged}[/value]")
+    ctx.console.print(
+        f"[muted]Safe defanged IOC:[/muted] [value]{escape(f'hxxps://{defanged}')}[/value]"
+    )
     ctx.console.print(
         f"[muted]Sandbox lookup:[/muted] [url]https://urlscan.io/search/#{quote(ctx.selected.domain)}[/url]"
     )
     if _confirm("Open anyway?") is not True:
         return _ActionResult.CONTINUE
     webbrowser.open(url)
-    ctx.console.print(f"[ok]→ Opened[/ok] [url]{url}[/url]")
+    ctx.console.print(f"[ok]→ Opened[/ok] [url]{escape(url)}[/url]")
     return _ActionResult.CONTINUE
 
 
@@ -244,7 +246,7 @@ def _handle_takedown(ctx: _ActionContext) -> str:
             if safe_path:
                 try:
                     Path(safe_path).write_text(report_text, encoding="utf-8")
-                    ctx.console.print(f"[ok]✓ Saved takedown request to {safe_path}[/ok]")
+                    ctx.console.print(f"[ok]✓ Saved takedown request to {escape(safe_path)}[/ok]")
                 except OSError as exc:
                     ctx.console.print(f"[danger]Error saving file: {escape(str(exc))}[/danger]")
             else:

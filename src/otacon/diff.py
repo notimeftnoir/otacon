@@ -151,6 +151,18 @@ def compute_diff(old: ScanReport, new: ScanReport) -> ReportDiff:
                     risk_score=res.risk_score,
                 )
             )
+        else:
+            changes = _compare_results(old_by_domain[domain], res, shared)
+            if changes:
+                diff.modified_domains.append(
+                    DomainDiff(
+                        domain=domain,
+                        status="modified",
+                        risk_level=res.risk_level,
+                        risk_score=res.risk_score,
+                        changes=changes,
+                    )
+                )
 
     for domain, res in old_by_domain.items():
         if domain not in new_by_domain:
@@ -162,21 +174,6 @@ def compute_diff(old: ScanReport, new: ScanReport) -> ReportDiff:
                     risk_score=res.risk_score,
                 )
             )
-
-    for domain, new_res in new_by_domain.items():
-        if domain in old_by_domain:
-            old_res = old_by_domain[domain]
-            changes = _compare_results(old_res, new_res, shared)
-            if changes:
-                diff.modified_domains.append(
-                    DomainDiff(
-                        domain=domain,
-                        status="modified",
-                        risk_level=new_res.risk_level,
-                        risk_score=new_res.risk_score,
-                        changes=changes,
-                    )
-                )
 
     return diff
 

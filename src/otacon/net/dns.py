@@ -2,12 +2,10 @@
 
 from __future__ import annotations
 
-import logging
 from typing import Any
 
 import aiodns
 
-_log = logging.getLogger("otacon.net.dns")
 # aiodns >= 4 renamed query() -> query_dns() and changed the return type from a
 # flat list of records with .host/.text to a DNSResult whose .answer holds
 # DNSRecords with typed .data payloads (addr / exchange / nsdname / data).
@@ -57,7 +55,7 @@ def is_timeout(exc: BaseException) -> bool:
 
 
 class _Record:
-    """Adapts an aiodns>=4 DNSRecord to the pre-4.0 .host / .text / .priority shape."""
+    """Adapts an aiodns>=4 DNSRecord to the pre-4.0 .host / .text shape."""
 
     __slots__ = ("_data", "ttl")
 
@@ -81,11 +79,6 @@ class _Record:
         if isinstance(payload, bytes):
             return payload.decode("utf-8", "replace")
         return str(payload)
-
-    @property
-    def priority(self) -> int:
-        """MX / SRV priority, 0 when the record type has none."""
-        return int(getattr(self._data, "priority", 0))
 
 
 async def query_records(resolver: Any, name: str, rtype: str) -> list[Any]:

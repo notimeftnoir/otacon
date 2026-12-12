@@ -9,6 +9,32 @@ from ..core.types import PermutationType
 
 _log = logging.getLogger("otacon.scoring.config")
 
+_ALLOWED_WEIGHT_KEYS: frozenset[str] = frozenset(
+    {
+        "points_resolves",
+        "points_http_2xx",
+        "points_http_3xx",
+        "points_http_4xx",
+        "points_http_5xx",
+        "points_mx",
+        "points_ssl",
+        "points_ssl_fresh",
+        "points_ssl_san_mismatch",
+        "points_redirect",
+        "points_age_fresh",
+        "points_age_new",
+        "points_age_recent",
+        "points_age_established",
+        "points_age_veteran",
+        "points_cloned_title",
+        "points_cloned_favicon",
+        "points_login_form",
+        "points_dnsbl",
+        "points_mail_spoofable",
+        "infra_cap",
+    }
+)
+
 
 class ScoringWeights:
     """Configurable scoring weights for risk calculation."""
@@ -75,7 +101,7 @@ class ScoringWeights:
                         _log.debug("ignoring kind_base override %r=%r", p_name, val)
             elif k == "kind_base":
                 continue
-            elif hasattr(self, k) and not k.startswith("_"):
+            elif k in _ALLOWED_WEIGHT_KEYS:
                 setattr(self, k, int(v))
             else:
                 _log.debug("ignoring unknown scoring weight override %r=%r", k, v)

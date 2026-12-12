@@ -12,7 +12,7 @@ from otacon.core.models import DomainResult, ScanReport
 from otacon.core.types import PermutationType, RiskLevel
 from otacon.engine.scanner import _tally
 from otacon.triage.dossier import _dossier
-from otacon.utils.theme import OTACON_THEME, WORDMARK, gradient, gradient_color
+from otacon.utils.theme import OTACON_THEME, WORDMARK, gradient_color
 
 
 def _console(**kw: object) -> tuple[Console, StringIO]:
@@ -37,7 +37,6 @@ def _hit(score: int, level: RiskLevel, **kw: object) -> DomainResult:
 def test_gradient_endpoints_match_stops() -> None:
     assert gradient_color(0.0) == "#00d7af"
     assert gradient_color(1.0) == "#5f8fff"
-    assert gradient("abc").plain == "abc"
 
 
 # --- splash -----------------------------------------------------------------

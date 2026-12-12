@@ -3,10 +3,7 @@
 from __future__ import annotations
 
 from rich.color import Color
-from rich.text import Text
 from rich.theme import Theme
-
-from ..core.types import RiskLevel
 
 OTACON_THEME = Theme(
     {
@@ -38,15 +35,6 @@ def gradient_color(t: float, stops: tuple[str, ...] = GRADIENT) -> str:
     f = t - i
     r, g, bl = (round(x + (y - x) * f) for x, y in zip(a, b, strict=True))
     return f"#{r:02x}{g:02x}{bl:02x}"
-
-
-def gradient(text: str, bold: bool = True) -> Text:
-    """Colours text character by character along the brand gradient."""
-    out = Text()
-    last = max(len(text) - 1, 1)
-    for i, ch in enumerate(text):
-        out.append(ch, style=f"{'bold ' if bold else ''}{gradient_color(i / last)}")
-    return out
 
 
 SAFE_GLYPHS = frozenset(
@@ -94,7 +82,5 @@ __all__ = [
     "SPOOF_INDEX",
     "TAGLINE",
     "WORDMARK",
-    "RiskLevel",
-    "gradient",
     "gradient_color",
 ]

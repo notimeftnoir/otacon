@@ -13,12 +13,13 @@ the other way round, as this module once did, it reported ``facebook.net`` and
 
 from __future__ import annotations
 
+import json
 import logging
 from typing import Any
 
 import httpx
 
-from .net.http import USER_AGENT
+from .net.http import USER_AGENT, read_capped_bytes
 from .permutations.rules import split_domain
 from .utils.validate import is_valid_domain, normalize_domain
 
@@ -37,6 +38,7 @@ _MIN_LABEL = 4
 # Each candidate costs a full probe; a brand with a long CT tail must not turn
 # one scan into thousands of requests.
 _MAX_CANDIDATES = 100
+_MAX_CT_BYTES = 10 * 1024 * 1024
 
 
 def registrable(name: str) -> str:
@@ -66,10 +68,31 @@ def _names(raw: Any) -> set[str]:
     return out
 
 
+async def _fetch_json_capped(
+    http: httpx.AsyncClient,
+    url: str,
+    *,
+    timeout: float | None = None,
+) -> Any:
+    """Fetches JSON with a hard response-size cap when the client supports streaming."""
+    stream_fn = getattr(http, "stream", None)
+    if callable(stream_fn):
+        kwargs: dict[str, Any] = {"timeout": timeout} if timeout is not None else {}
+        async with http.stream("GET", url, **kwargs) as resp:
+            if resp.status_code != 200:
+                return []
+            raw = await read_capped_bytes(resp, _MAX_CT_BYTES + 1)
+            if len(raw) > _MAX_CT_BYTES:
+                _log.debug("CT log response exceeded %d-byte cap for %s", _MAX_CT_BYTES, url)
+                return []
+            return json.loads(raw.decode("utf-8", "replace"))
+    resp = await (http.get(url, timeout=timeout) if timeout is not None else http.get(url))
+    return resp.json() if resp.status_code == 200 else []
+
+
 async def _own_domains(http: httpx.AsyncClient, target: str) -> set[str]:
     """Registrable domains that share a certificate with *target*."""
-    resp = await http.get(_CERTSPOTTER_URL.format(domain=target))
-    data = resp.json() if resp.status_code == 200 else []
+    data = await _fetch_json_capped(http, _CERTSPOTTER_URL.format(domain=target))
     own = {target}
     for item in data if isinstance(data, list) else []:
         if isinstance(item, dict):
@@ -79,8 +102,7 @@ async def _own_domains(http: httpx.AsyncClient, target: str) -> set[str]:
 
 async def _label_matches(http: httpx.AsyncClient, label: str) -> set[str]:
     """Registrable domains from every unexpired certificate naming *label*."""
-    resp = await http.get(_CRTSH_URL.format(label=label), timeout=_CRTSH_TIMEOUT)
-    data = resp.json() if resp.status_code == 200 else []
+    data = await _fetch_json_capped(http, _CRTSH_URL.format(label=label), timeout=_CRTSH_TIMEOUT)
     found: set[str] = set()
     for item in data if isinstance(data, list) else []:
         if isinstance(item, dict):

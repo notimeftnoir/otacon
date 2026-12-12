@@ -17,8 +17,10 @@ from ..triage.workflow import run as _interactive_run
 from ..utils.theme import BANNER, OTACON_THEME
 from .commands.diff import execute_diff
 from .commands.generate import execute_generate
-from .commands.scan import _CI, _FILTER, _NET, _OUT, execute_scan
+from .commands.scan import execute_scan
 from .state import _CliState
+
+_OUT, _NET, _FILTER, _CI = "Reports", "Network", "Filtering", "Scoring & CI"
 
 
 def _ensure_unicode_output() -> None:

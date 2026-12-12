@@ -25,6 +25,7 @@ USER_AGENT = "Otacon/4 (+domain-monitoring)"
 DEFAULT_HTTP_TIMEOUT = 4.0
 HTTP_DEADLINE = 15.0
 HTTPS_GRACE = 2.0
+_PROBE_ERRORS = (httpx.HTTPError, UnicodeError, OSError, TimeoutError)
 
 
 class HTTPProbeResult(tuple[Any, ...]):
@@ -56,16 +57,42 @@ class HTTPProbeResult(tuple[Any, ...]):
         return obj
 
 
-async def read_capped_body(resp: httpx.Response) -> str:
-    """Streams and bounds response body to _MAX_BODY_BYTES preventing decompression bombs."""
+_EMPTY_PROBE = HTTPProbeResult(None, None, None, None, False, None)
+
+
+async def read_capped_bytes(resp: httpx.Response, limit: int = _MAX_BODY_BYTES) -> bytes:
+    """Streams and bounds raw response bytes to *limit*, preventing decompression bombs."""
     chunks: list[bytes] = []
     total = 0
     async for chunk in resp.aiter_bytes():
         chunks.append(chunk)
         total += len(chunk)
-        if total >= _MAX_BODY_BYTES:
+        if total >= limit:
             break
-    return b"".join(chunks)[:_MAX_BODY_BYTES].decode("utf-8", "replace")
+    return b"".join(chunks)[:limit]
+
+
+async def read_capped_body(resp: httpx.Response) -> str:
+    """Streams and bounds response body to _MAX_BODY_BYTES preventing decompression bombs."""
+    return (await read_capped_bytes(resp, _MAX_BODY_BYTES)).decode("utf-8", "replace")
+
+
+def _safe_favicon_url(scheme: str, domain: str, fav_url: str) -> str:
+    """Restricts favicon fetches to http(s), the probed host, and standard web ports."""
+    fallback = f"{scheme}://{domain}/favicon.ico"
+    try:
+        parsed = urlparse(fav_url)
+        port = parsed.port
+    except ValueError:
+        return fallback
+    if parsed.scheme not in ("http", "https"):
+        return fallback
+    host = parsed.hostname.lower().rstrip(".") if parsed.hostname else ""
+    if host != domain.lower().rstrip("."):
+        return fallback
+    if port not in (None, 80, 443):
+        return fallback
+    return fav_url
 
 
 async def probe_http(
@@ -78,13 +105,12 @@ async def probe_http(
 
     async def _fetch_favicon(scheme: str, fav_url: str) -> int | None:
         with contextlib.suppress(Exception):
-            parsed = urlparse(fav_url)
-            host = parsed.hostname.lower().rstrip(".") if parsed.hostname else ""
-            if host and host != domain.lower().rstrip("."):
-                fav_url = f"{scheme}://{domain}/favicon.ico"
-            fav_resp = await http_client.get(fav_url, timeout=2.5)
-            if 200 <= fav_resp.status_code < 300 and fav_resp.content:
-                return shodan_favicon_hash(fav_resp.content[:_MAX_BODY_BYTES])
+            safe_url = _safe_favicon_url(scheme, domain, fav_url)
+            async with http_client.stream("GET", safe_url, timeout=2.5) as fav_resp:
+                if 200 <= fav_resp.status_code < 300:
+                    data = await read_capped_bytes(fav_resp, _MAX_BODY_BYTES)
+                    if data:
+                        return shodan_favicon_hash(data)
         return None
 
     async def _get(scheme: str) -> HTTPProbeResult:
@@ -110,10 +136,21 @@ async def probe_http(
         async with asyncio.timeout(deadline):
             return await _get(scheme)
 
+    async def _settle_fallback(task: asyncio.Task[HTTPProbeResult]) -> HTTPProbeResult:
+        if not task.done():
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await task
+        exc = task.exception()
+        if exc is None:
+            return task.result()
+        if not isinstance(exc, _PROBE_ERRORS):
+            raise exc
+        return _EMPTY_PROBE
+
     https_task = asyncio.create_task(_timed_get("https"))
     http_task = asyncio.create_task(_timed_get("http"))
 
-    done, pending = await asyncio.wait([https_task, http_task], return_when=asyncio.FIRST_COMPLETED)
+    done, _ = await asyncio.wait([https_task, http_task], return_when=asyncio.FIRST_COMPLETED)
     if https_task in done:
         https_exc = https_task.exception()
         if https_exc is None:
@@ -121,37 +158,22 @@ async def probe_http(
             with contextlib.suppress(asyncio.CancelledError, Exception):
                 await http_task
             return https_task.result()
-        if not isinstance(https_exc, (httpx.HTTPError, UnicodeError, OSError, TimeoutError)):
+        if not isinstance(https_exc, _PROBE_ERRORS):
             http_task.cancel()
             raise https_exc
-        if http_task in pending:
-            with contextlib.suppress(asyncio.CancelledError, Exception):
-                await http_task
-        http_exc = http_task.exception()
-        if http_exc is None:
+        return await _settle_fallback(http_task)
+
+    http_exc = http_task.exception()
+    if http_exc is None:
+        try:
+            async with asyncio.timeout(grace):
+                return await https_task
+        except _PROBE_ERRORS:
             return http_task.result()
-        if not isinstance(http_exc, (httpx.HTTPError, UnicodeError, OSError, TimeoutError)):
-            raise http_exc
-        return HTTPProbeResult(None, None, None, None, False, None)
-    else:
-        http_exc = http_task.exception()
-        if http_exc is None:
-            try:
-                async with asyncio.timeout(grace):
-                    return await https_task
-            except (TimeoutError, httpx.HTTPError, UnicodeError, OSError):
-                return http_task.result()
-        if not isinstance(http_exc, (httpx.HTTPError, UnicodeError, OSError, TimeoutError)):
-            https_task.cancel()
-            raise http_exc
-        with contextlib.suppress(asyncio.CancelledError, Exception):
-            await https_task
-        https_exc = https_task.exception()
-        if https_exc is None:
-            return https_task.result()
-        if not isinstance(https_exc, (httpx.HTTPError, UnicodeError, OSError, TimeoutError)):
-            raise https_exc
-        return HTTPProbeResult(None, None, None, None, False, None)
+    if not isinstance(http_exc, _PROBE_ERRORS):
+        https_task.cancel()
+        raise http_exc
+    return await _settle_fallback(https_task)
 
 
 __all__ = [
@@ -163,4 +185,5 @@ __all__ = [
     "HTTPProbeResult",
     "probe_http",
     "read_capped_body",
+    "read_capped_bytes",
 ]

@@ -8,6 +8,17 @@ from ..scoring.engine import count_fresh, get_age_fresh_days
 from .console import _signals
 
 
+def _md_code(value: str) -> str:
+    """Formats untrusted text as a Markdown inline code span safe inside GFM tables."""
+    clean = value.replace("\r", "").replace("\n", " ").replace("|", "\\|")
+    fence = "`"
+    while fence in clean:
+        fence += "`"
+    if clean.startswith("`") or clean.endswith("`"):
+        return f"{fence} {clean} {fence}"
+    return f"{fence}{clean}{fence}"
+
+
 def _verdict_banner_md(report: ScanReport) -> str:
     """Plain-text verdict summary line for markdown documents."""
     registered = report.registered
@@ -33,7 +44,7 @@ def to_markdown(report: ScanReport) -> str:
         "",
         _verdict_banner_md(report),
         "",
-        f"**Target:** `{report.target}`  ",
+        f"**Target:** {_md_code(report.target)}  ",
         f"**Date:** {report.started_at:%Y-%m-%d %H:%M %Z}  ",
         f"**Permutations checked:** {report.total_permutations}  ",
         f"**Registered variants:** {len(report.registered)}",
@@ -53,7 +64,7 @@ def to_markdown(report: ScanReport) -> str:
     ]
     for r in threats:
         lines.append(
-            f"| `{r.domain}` | {r.kind.value} | "
+            f"| {_md_code(r.domain)} | {r.kind.value} | "
             f"{r.risk_score} ({r.risk_level.value}) | {_signals(r)} |"
         )
 

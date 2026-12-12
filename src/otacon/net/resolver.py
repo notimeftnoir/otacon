@@ -125,10 +125,10 @@ class Resolver:
         )
         # One client for every RDAP lookup in the scan. Built per domain it
         # meant a fresh TLS handshake to rdap.org for each one, which is the
-        # slowest part of a scan of a busy brand. follow_redirects is required:
-        # rdap.org always redirects to the authoritative registry.
+        # slowest part of a scan of a busy brand. Redirects are validated and
+        # followed explicitly inside fetch_rdap() rather than blindly by httpx.
         self._rdap = httpx.AsyncClient(
-            follow_redirects=True,
+            follow_redirects=False,
             timeout=DEFAULT_RDAP_TIMEOUT,
             headers={"User-Agent": USER_AGENT},
         )
@@ -275,6 +275,58 @@ class Resolver:
         async with self._whois_sem:
             return await fetch_domain_age(domain, client=self._rdap)
 
+    async def _enrich_registered(
+        self, domain: str, has_mx: bool
+    ) -> tuple[
+        list[str],
+        datetime | None,
+        int | None,
+        bool,
+        str | None,
+        bool,
+        str | None,
+        bool,
+        str | None,
+        bool,
+    ]:
+        """Runs post-registration lookups (NS, WHOIS, DNSBL, email security) concurrently."""
+        t_whois = None
+        t_dnsbl = None
+        t_email = None
+        async with asyncio.TaskGroup() as tg:
+            t_ns = tg.create_task(self._resolve_ns(domain))
+            if self._check_whois:
+                t_whois = tg.create_task(self._fetch_whois(domain))
+            if self._enable_dnsbl:
+                t_dnsbl = tg.create_task(self._check_dnsbl(domain))
+            if has_mx:
+                t_email = tg.create_task(self._check_email_security(domain))
+
+        created_at, age_days = t_whois.result() if t_whois is not None else (None, None)
+        dnsbl_listed, dnsbl_source = t_dnsbl.result() if t_dnsbl is not None else (False, None)
+        if t_email is not None:
+            has_spf, spf_record, has_dmarc, dmarc_policy, is_mail_spoofable = t_email.result()
+        else:
+            has_spf, spf_record, has_dmarc, dmarc_policy, is_mail_spoofable = (
+                False,
+                None,
+                False,
+                None,
+                False,
+            )
+        return (
+            t_ns.result(),
+            created_at,
+            age_days,
+            dnsbl_listed,
+            dnsbl_source,
+            has_spf,
+            spf_record,
+            has_dmarc,
+            dmarc_policy,
+            is_mail_spoofable,
+        )
+
     async def check_one(self, perm: Permutation) -> DomainResult:
         """Fully checks a single domain permutation variant against network signals."""
         async with self._sem:
@@ -340,31 +392,18 @@ class Resolver:
                 is_mail_spoofable = False
 
                 if is_registered:
-                    t_whois = None
-                    t_dnsbl = None
-                    t_email = None
-                    async with asyncio.TaskGroup() as tg:
-                        t_ns = tg.create_task(self._resolve_ns(perm.domain))
-                        if self._check_whois:
-                            t_whois = tg.create_task(self._fetch_whois(perm.domain))
-                        if self._enable_dnsbl:
-                            t_dnsbl = tg.create_task(self._check_dnsbl(perm.domain))
-                        if has_mx:
-                            t_email = tg.create_task(self._check_email_security(perm.domain))
-
-                    ns_records = t_ns.result()
-                    if t_whois is not None:
-                        created_at, age_days = t_whois.result()
-                    if t_dnsbl is not None:
-                        dnsbl_listed, dnsbl_source = t_dnsbl.result()
-                    if t_email is not None:
-                        (
-                            has_spf,
-                            spf_record,
-                            has_dmarc,
-                            dmarc_policy,
-                            is_mail_spoofable,
-                        ) = t_email.result()
+                    (
+                        ns_records,
+                        created_at,
+                        age_days,
+                        dnsbl_listed,
+                        dnsbl_source,
+                        has_spf,
+                        spf_record,
+                        has_dmarc,
+                        dmarc_policy,
+                        is_mail_spoofable,
+                    ) = await self._enrich_registered(perm.domain, has_mx)
 
                 return DomainResult(
                     domain=perm.domain,

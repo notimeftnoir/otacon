@@ -30,8 +30,6 @@ from ...utils.validate import (
 )
 from ..state import _state
 
-_OUT, _NET, _FILTER, _CI = "Reports", "Network", "Filtering", "Scoring & CI"
-
 
 def _load_exclusions(raw: str | None, file: Path | None) -> set[str]:
     out: set[str] = set()
@@ -144,6 +142,92 @@ def _print_next_steps(
     active_console.print()
 
 
+def _safe_write_report(path: Path, content: str, label: str, console: Console) -> None:
+    """Writes a report payload after validating that the destination path is safe."""
+    target_path = safe_cli_path(str(path))
+    if not target_path:
+        console.print(
+            f"[danger]Error: refusing to write to unsafe path: {escape(str(path))}[/danger]"
+        )
+        return
+    try:
+        dest = Path(target_path)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_text(content, encoding="utf-8")
+        console.print(f"[ok]→ {label} saved:[/ok] [url]{escape(target_path)}[/url]")
+    except OSError as exc:
+        console.print(f"[danger]Error saving {label}: {escape(str(exc))}[/danger]")
+
+
+def _write_reports(
+    all_reports: dict[str, ScanReport],
+    console: Console,
+    *,
+    json_out: Path | None,
+    md_out: Path | None,
+    csv_out: Path | None,
+    html_out: Path | None,
+) -> None:
+    """Writes requested JSON, Markdown, CSV, and HTML reports to disk."""
+    multi = len(all_reports) > 1
+    single_rpt = next(iter(all_reports.values()))
+
+    if json_out:
+        content = aggregate_json(all_reports) if multi else to_json(single_rpt)
+        _safe_write_report(json_out, content, "JSON", console)
+
+    if md_out:
+        if multi:
+            console.print(
+                "[muted]--markdown is not supported for multi-domain scans; "
+                "use --json or --html.[/muted]"
+            )
+        else:
+            _safe_write_report(md_out, to_markdown(single_rpt), "Markdown", console)
+
+    if csv_out:
+        if multi:
+            console.print(
+                "[muted]--csv is not supported for multi-domain scans; "
+                "use --json or --html.[/muted]"
+            )
+        else:
+            _safe_write_report(csv_out, to_csv(single_rpt), "CSV", console)
+
+    if html_out:
+        content = aggregate_html(all_reports) if multi else to_html(single_rpt)
+        _safe_write_report(html_out, content, "HTML", console)
+
+
+def _enforce_fail_on(
+    fail_on: str,
+    all_reports: dict[str, ScanReport],
+    scan_errors: list[str],
+    console: Console,
+) -> None:
+    """Enforces CI gating thresholds, exiting 2 on threats or 3 on unverified scans."""
+    threshold = RiskLevel(fail_on)
+    if any(
+        r.risk_level.rank >= threshold.rank for rep in all_reports.values() for r in rep.registered
+    ):
+        raise typer.Exit(2)
+    # Nothing crossed the threshold — but a gate may only say so when the
+    # scan could actually tell. A broken resolver, probes that raised, a
+    # reputation list that refused to answer or a domain that was never
+    # scanned all look like "nothing found", and exit 0 would turn them
+    # into a green nightly build.
+    unverified = scan_errors + [
+        d for d, rep in all_reports.items() if rep.degraded or rep.dnsbl_refused
+    ]
+    if unverified:
+        console.print(
+            "[warn]⚠ --fail-on: could not verify "
+            + escape(", ".join(unverified))
+            + " — exiting 3 rather than reporting a clean result.[/warn]"
+        )
+        raise typer.Exit(3)
+
+
 def execute_scan(
     ctx: typer.Context,
     console: Console,
@@ -164,6 +248,7 @@ def execute_scan(
     fail_on: str | None,
     weights_file: Path | None,
 ) -> None:
+    """Executes domain scans, renders console output, exports reports, and applies CI gates."""
     quiet = _state(ctx).quiet
     domains = _load_domains(domain or [], domains_file)
 
@@ -222,50 +307,14 @@ def execute_scan(
     if len(domains) > 1:
         reporters.render_aggregate_summary(all_reports, scan_errors, console)
 
-    multi = len(all_reports) > 1
-
-    def _safe_write(path: Path, content: str, label: str) -> None:
-        target_path = safe_cli_path(str(path))
-        if not target_path:
-            console.print(
-                f"[danger]Error: refusing to write to unsafe path: {escape(str(path))}[/danger]"
-            )
-            return
-        try:
-            dest = Path(target_path)
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            dest.write_text(content, encoding="utf-8")
-            console.print(f"[ok]→ {label} saved:[/ok] [url]{escape(target_path)}[/url]")
-        except OSError as exc:
-            console.print(f"[danger]Error saving {label}: {escape(str(exc))}[/danger]")
-
-    if json_out:
-        single_rpt = next(iter(all_reports.values()))
-        content = aggregate_json(all_reports) if multi else to_json(single_rpt)
-        _safe_write(json_out, content, "JSON")
-
-    if md_out:
-        if multi:
-            console.print(
-                "[muted]--markdown is not supported for multi-domain scans; "
-                "use --json or --html.[/muted]"
-            )
-        else:
-            _safe_write(md_out, to_markdown(next(iter(all_reports.values()))), "Markdown")
-
-    if csv_out:
-        if multi:
-            console.print(
-                "[muted]--csv is not supported for multi-domain scans; "
-                "use --json or --html.[/muted]"
-            )
-        else:
-            _safe_write(csv_out, to_csv(next(iter(all_reports.values()))), "CSV")
-
-    if html_out:
-        single_rpt = next(iter(all_reports.values()))
-        content = aggregate_html(all_reports) if multi else to_html(single_rpt)
-        _safe_write(html_out, content, "HTML")
+    _write_reports(
+        all_reports,
+        console,
+        json_out=json_out,
+        md_out=md_out,
+        csv_out=csv_out,
+        html_out=html_out,
+    )
 
     _print_next_steps(
         all_reports,
@@ -275,41 +324,17 @@ def execute_scan(
     )
 
     if quiet:
-        sys.stdout.write(
-            (aggregate_json(all_reports) if multi else to_json(next(iter(all_reports.values()))))
-            + "\n"
+        multi = len(all_reports) > 1
+        payload = (
+            aggregate_json(all_reports) if multi else to_json(next(iter(all_reports.values())))
         )
+        sys.stdout.write(payload + "\n")
 
     if fail_on is not None:
-        threshold = RiskLevel(fail_on)
-        if any(
-            r.risk_level.rank >= threshold.rank
-            for rep in all_reports.values()
-            for r in rep.registered
-        ):
-            raise typer.Exit(2)
-        # Nothing crossed the threshold — but a gate may only say so when the
-        # scan could actually tell. A broken resolver, probes that raised, a
-        # reputation list that refused to answer or a domain that was never
-        # scanned all look like "nothing found", and exit 0 would turn them
-        # into a green nightly build.
-        unverified = scan_errors + [
-            d for d, rep in all_reports.items() if rep.degraded or rep.dnsbl_refused
-        ]
-        if unverified:
-            console.print(
-                "[warn]⚠ --fail-on: could not verify "
-                + escape(", ".join(unverified))
-                + " — exiting 3 rather than reporting a clean result.[/warn]"
-            )
-            raise typer.Exit(3)
+        _enforce_fail_on(fail_on, all_reports, scan_errors, console)
 
 
 __all__ = [
-    "_CI",
-    "_FILTER",
-    "_NET",
-    "_OUT",
     "_load_domains",
     "_load_exclusions",
     "_load_weights",

@@ -378,6 +378,43 @@ def _table_html(rows: list[DomainResult], prefix: str = "f") -> str:
     )
 
 
+_HTML_LOGO = (
+    f" {LOGO_DOTS_TOP}\n"
+    '   OTAC<span class="brand">\u041e</span>N'
+    '  <span class="muted">[0x041E] homoglyph target</span>\n'
+    f' {LOGO_DOTS_BOT}  <span class="muted">domain impersonation detector</span>'
+)
+
+
+def _render_document(
+    title: str,
+    meta_line: str,
+    body: str,
+    *,
+    extra_css: str = "",
+) -> str:
+    """Wraps report sections in the shared self-contained HTML shell."""
+    style = f"{_CSS}\n{extra_css}" if extra_css else _CSS
+    return f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta http-equiv="Content-Security-Policy" content="{_CSP}">
+  <meta name="referrer" content="no-referrer">
+  <title>{title}</title>
+  <style>{style}</style>
+</head>
+<body>
+  <header>
+    <pre class="logo">{_HTML_LOGO}</pre>
+    <div class="meta">{meta_line}</div>
+  </header>
+{body}
+</body>
+</html>"""
+
+
 def to_html(report: ScanReport) -> str:
     """Returns a complete self-contained HTML document for the scan report."""
     target = _h(report.target)
@@ -402,12 +439,6 @@ def to_html(report: ScanReport) -> str:
     if defensive:
         footer_parts.append(f'<span class="warn">{GLYPH_DEFENSIVE} {defensive} defensive</span>')
 
-    logo = (
-        f" {LOGO_DOTS_TOP}\n"
-        '   OTAC<span class="brand">\u041e</span>N'
-        '  <span class="muted">[0x041E] homoglyph target</span>\n'
-        f' {LOGO_DOTS_BOT}  <span class="muted">domain impersonation detector</span>'
-    )
     meta_line = (
         f'<span class="field">Target:</span> <span class="value">{target}</span> &nbsp;'
         f'<span class="field">Date:</span> <span class="value">{started}</span> &nbsp;'
@@ -421,32 +452,15 @@ def to_html(report: ScanReport) -> str:
         else ""
     )
 
-    return f"""<!DOCTYPE html>
-<html lang="en">
-<head>
-  <meta charset="UTF-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <meta http-equiv="Content-Security-Policy" content="{_CSP}">
-  <meta name="referrer" content="no-referrer">
-  <title>Otacon — {target}</title>
-  <style>{_CSS}</style>
-</head>
-<body>
-  <header>
-    <pre class="logo">{logo}</pre>
-    <div class="meta">{meta_line}</div>
-  </header>
-
-  <div class="verdict">{_verdict_html(report)}</div>
-
-  {_table_html(rows)}
-
-  <footer>
-    {sep.join(footer_parts)}
-    {defensive_note}
-  </footer>
-</body>
-</html>"""
+    body = (
+        f'\n  <div class="verdict">{_verdict_html(report)}</div>\n\n'
+        f"  {_table_html(rows)}\n\n"
+        f"  <footer>\n"
+        f"    {sep.join(footer_parts)}\n"
+        f"    {defensive_note}\n"
+        f"  </footer>"
+    )
+    return _render_document(f"Otacon — {target}", meta_line, body)
 
 
 def aggregate_html(reports: dict[str, ScanReport]) -> str:
@@ -493,13 +507,6 @@ def aggregate_html(reports: dict[str, ScanReport]) -> str:
             f"{_table_html(rows, prefix=f'f-{safe_dom}')}"
         )
 
-    logo = (
-        f" {LOGO_DOTS_TOP}\n"
-        '   OTAC<span class="brand">\u041e</span>N'
-        '  <span class="muted">[0x041E] homoglyph target</span>\n'
-        f" {LOGO_DOTS_BOT}"
-        '  <span class="muted">domain impersonation detector</span>'
-    )
     meta_line = (
         f'<span class="field">Date:</span> <span class="value">{started}</span>'
         f' &nbsp; <span class="field">Domains:</span>'
@@ -512,26 +519,13 @@ def aggregate_html(reports: dict[str, ScanReport]) -> str:
         "color:var(--brand);border-bottom:1px solid var(--border);"
         "padding-bottom:.3em;margin-top:2em"
     )
-    return f"""<!DOCTYPE html>
-<html lang="en">
-<head>
-  <meta charset="UTF-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <meta http-equiv="Content-Security-Policy" content="{_CSP}">
-  <meta name="referrer" content="no-referrer">
-  <title>Otacon — Multi-domain Scan</title>
-  <style>{_CSS}
-h2{{{h2_style}}}</style>
-</head>
-<body>
-  <header>
-    <pre class="logo">{logo}</pre>
-    <div class="meta">{meta_line}</div>
-  </header>
-  {summary_table}
-  {domain_sections}
-</body>
-</html>"""
+    body = f"  {summary_table}\n  {domain_sections}"
+    return _render_document(
+        "Otacon — Multi-domain Scan",
+        meta_line,
+        body,
+        extra_css=f"h2{{{h2_style}}}",
+    )
 
 
 __all__ = [
