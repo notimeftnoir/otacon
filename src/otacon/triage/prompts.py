@@ -85,7 +85,7 @@ def _confirm(message: str) -> bool | None:
             key_bindings=_yn_bindings(),
         )
         return answer.strip().lower() == "y"
-    except KeyboardInterrupt:
+    except (KeyboardInterrupt, EOFError):
         return None
 
 

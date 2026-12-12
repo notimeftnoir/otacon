@@ -236,8 +236,7 @@ def test_generate_command_writes_wordlist(tmp_path: Path, monkeypatch) -> None:
 def test_generate_command_refuses_unsafe_output_path(tmp_path: Path) -> None:
     runner = CliRunner()
     result = runner.invoke(app, ["generate", "example.com", "-o", "nul.txt"])
-    # Should still exit 0 (warn + skip write), not crash
-    assert result.exit_code == 0
+    assert result.exit_code == 1
     assert "unsafe path" in result.output
 
 
@@ -312,7 +311,7 @@ def test_scan_refuses_unsafe_output_path(tmp_path, monkeypatch) -> None:
 
     runner = CliRunner()
     result = runner.invoke(app, ["scan", "example.com", "--json", "CON.json"])
-    assert result.exit_code == 0
+    assert result.exit_code == 1
     assert "unsafe path" in result.output
 
 
@@ -666,8 +665,45 @@ def test_scan_json_write_oserror_is_reported(tmp_path: Path, monkeypatch) -> Non
 
     runner = CliRunner()
     result = runner.invoke(app, ["scan", "example.com", "--json", "r.json"])
-    assert result.exit_code == 0
+    assert result.exit_code == 1
     assert "Error saving JSON" in result.output
+
+
+def test_scan_continues_writing_other_reports_after_output_error(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from otacon.core.models import ScanReport
+
+    async def fake_run_scan(domain, concurrency, check_http, exclude=None, quiet=False, **kwargs):
+        return ScanReport(target=domain, total_permutations=0)
+
+    monkeypatch.setattr("otacon.cli.commands.scan._run_scan", fake_run_scan)
+    (tmp_path / "bad.json").mkdir()
+    monkeypatch.chdir(tmp_path)
+
+    result = CliRunner().invoke(
+        app, ["scan", "example.com", "--json", "bad.json", "--md", "report.md"]
+    )
+
+    assert result.exit_code == 1
+    assert "Error saving JSON" in result.output
+    assert (tmp_path / "report.md").exists()
+
+
+def test_diff_json_write_oserror_is_reported(tmp_path: Path) -> None:
+    from otacon.core.models import ScanReport
+
+    report_path = tmp_path / "report.json"
+    report_path.write_text(ScanReport(target="example.com").model_dump_json(), encoding="utf-8")
+    output_path = tmp_path / "diff.json"
+    output_path.mkdir()
+
+    result = CliRunner().invoke(
+        app, ["diff", str(report_path), str(report_path), "--json", str(output_path)]
+    )
+
+    assert result.exit_code == 1
+    assert "Error saving diff report" in result.output
 
 
 # ---------------------------------------------------------------------------
@@ -681,7 +717,7 @@ def test_generate_wordlist_write_oserror_is_reported(tmp_path: Path, monkeypatch
 
     runner = CliRunner()
     result = runner.invoke(app, ["generate", "example.com", "-o", "wordlist.txt"])
-    assert result.exit_code == 0
+    assert result.exit_code == 1
     assert "Error saving wordlist" in result.output
 
 
@@ -840,6 +876,14 @@ def test_scan_exception_in_one_domain_continues_rest(monkeypatch) -> None:
 def test_load_domains_oserror_raises_bad_parameter(tmp_path: Path) -> None:
     with pytest.raises(typer.BadParameter, match="cannot read domains-file"):
         cli_scan._load_domains([], tmp_path)  # directory → IsADirectoryError (OSError subclass)
+
+
+def test_load_domains_rejects_non_utf8_file(tmp_path: Path) -> None:
+    file_path = tmp_path / "domains.txt"
+    file_path.write_bytes(b"example.com\n\xff")
+
+    with pytest.raises(typer.BadParameter, match="domains-file must be valid UTF-8"):
+        cli_scan._load_domains([], file_path)
 
 
 def test_load_domains_empty_input_returns_empty_list() -> None:

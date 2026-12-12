@@ -19,8 +19,9 @@ from otacon.net.http import _safe_favicon_url, probe_http
 from otacon.net.rdap import _MAX_RDAP_BYTES, _is_safe_rdap_url, fetch_rdap
 from otacon.reporters.markdown import to_markdown
 from otacon.scoring.config import ScoringWeights
-from otacon.triage.actions import _ActionContext, _handle_open
+from otacon.triage.actions import _ActionContext, _handle_open, _suggest_defensive_whitelist
 from otacon.utils.theme import OTACON_THEME
+from otacon.utils.validate import safe_cli_path, safe_relative_path
 
 # ---------------------------------------------------------------------------
 # 1. Favicon URL restriction & streaming cap
@@ -213,3 +214,59 @@ def test_scoring_weights_rejects_non_allowlisted_keys() -> None:
     weights = ScoringWeights({"points_mx": 42, "unknown_attr": 99, "__class__": 1})
     assert weights.points_mx == 42
     assert not hasattr(weights, "unknown_attr")
+
+
+# ---------------------------------------------------------------------------
+# 7. Path validation, browser open guard, and whitelist Unicode safety
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("bad_path", ["CON/report.json", "subdir/NUL.txt/out.json", "aux/a.html"])
+def test_path_validators_reject_reserved_windows_names_in_parent_dirs(bad_path: str) -> None:
+    assert safe_relative_path(bad_path) is None
+    assert safe_cli_path(bad_path) is None
+
+
+def test_handle_open_refuses_invalid_domain_without_launching_browser() -> None:
+    buf = StringIO()
+    console = Console(file=buf, theme=OTACON_THEME, width=120)
+    res = DomainResult(
+        domain="evil.com/phish@attacker.test",
+        kind=PermutationType.TYPO,
+        resolves=True,
+        risk_score=80,
+        risk_level=RiskLevel.HIGH,
+    )
+    report = ScanReport(target="example.com", results=[res])
+    ctx = _ActionContext(res, "example.com", True, report, set(), console)
+    with (
+        patch("otacon.triage.actions._confirm", return_value=True),
+        patch("otacon.triage.actions.webbrowser.open") as mock_open,
+    ):
+        _handle_open(ctx)
+
+    mock_open.assert_not_called()
+    assert "refusing to open invalid domain" in buf.getvalue()
+
+
+def test_suggest_defensive_whitelist_handles_invalid_utf8(
+    tmp_path: object, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from pathlib import Path
+
+    root = Path(str(tmp_path))
+    monkeypatch.chdir(root)
+    (root / "whitelist.txt").write_bytes(b"\xff\xfeinvalid")
+    res = DomainResult(
+        domain="example-def.com",
+        kind=PermutationType.COMBO,
+        resolves=True,
+        is_likely_defensive=True,
+    )
+    report = ScanReport(target="example.com", results=[res])
+    buf = StringIO()
+    console = Console(file=buf, theme=OTACON_THEME, width=120)
+    with patch("otacon.triage.actions._confirm", return_value=True):
+        _suggest_defensive_whitelist(report, console)
+
+    assert "Error updating whitelist" in buf.getvalue()

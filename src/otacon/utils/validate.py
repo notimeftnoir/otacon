@@ -92,6 +92,11 @@ def parse_redirect(url: str) -> tuple[str, str] | None:
     return (parsed.hostname or "").lower().rstrip("."), parsed.scheme
 
 
+def _has_reserved_win_name(candidate: Path) -> bool:
+    """Returns True if any component of *candidate* is a reserved Windows device name."""
+    return any(part.split(".")[0].upper() in _WIN_RESERVED for part in candidate.parts)
+
+
 def safe_relative_path(filename: str, base: str | None = None) -> str | None:
     """Validates that a path is strictly relative and contained within base directory."""
     if not filename or "\x00" in filename:
@@ -101,8 +106,7 @@ def safe_relative_path(filename: str, base: str | None = None) -> str | None:
     candidate = Path(filename)
     if candidate.is_absolute() or candidate.drive:
         return None
-    stem = candidate.name.split(".")[0].upper()
-    if stem in _WIN_RESERVED:
+    if _has_reserved_win_name(candidate):
         return None
     base_path = Path(base).resolve() if base else Path.cwd().resolve()
     resolved = (base_path / candidate).resolve()
@@ -122,8 +126,7 @@ def safe_cli_path(filename: str) -> str | None:
     if not filename or "\x00" in filename:
         return None
     candidate = Path(filename)
-    stem = candidate.name.split(".")[0].upper()
-    if stem in _WIN_RESERVED:
+    if _has_reserved_win_name(candidate):
         return None
     try:
         return str(candidate.resolve())

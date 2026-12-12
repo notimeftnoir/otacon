@@ -149,8 +149,12 @@ def _interactive_scan(domain: str, console: Console) -> None:
     if whitelist_path.exists():
         try:
             exclusions = parse_domain_list(whitelist_path.read_text(encoding="utf-8"))
-        except OSError as exc:
+        except (OSError, UnicodeError) as exc:
             _log.debug("Could not read whitelist.txt: %s", exc)
+            console.print(
+                f"[warn]⚠ Could not read whitelist.txt: {escape(str(exc))}. "
+                "Continuing without exclusions.[/warn]"
+            )
 
     report = run_async(
         _scan(

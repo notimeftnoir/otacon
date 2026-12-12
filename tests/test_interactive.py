@@ -338,25 +338,30 @@ def test_interactive_scan_reads_whitelist_file(monkeypatch, tmp_path):
     assert mock_scan.call_args[1]["exclude"] == {"gooogle.com", "google-inc.com"}
 
 
-def test_interactive_scan_ignores_unreadable_whitelist_file(monkeypatch, tmp_path):
-    """An unreadable whitelist.txt must degrade gracefully instead of crashing
-    the interactive scan."""
+@pytest.mark.parametrize(
+    "read_error",
+    [OSError("permission denied"), UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid byte")],
+)
+def test_interactive_scan_reports_unreadable_whitelist_file(monkeypatch, tmp_path, read_error):
+    """An unreadable whitelist.txt warns the operator before continuing without exclusions."""
     monkeypatch.chdir(tmp_path)
     (tmp_path / "whitelist.txt").write_text("gooogle.com\n", encoding="utf-8")
     mock_report = ScanReport(target="example.com", total_permutations=0)
+    console = MagicMock()
 
     with (
         _patch_triage("questionary") as mock_q,
         _patch_triage("_confirm", return_value=False),
         _patch_triage("_scan", new_callable=AsyncMock) as mock_scan,
         _patch_triage("reporters"),
-        patch.object(Path, "read_text", side_effect=OSError("permission denied")),
+        patch.object(Path, "read_text", side_effect=read_error),
     ):
         mock_q.select.return_value.ask.return_value = "full"
         mock_scan.return_value = mock_report
-        _interactive_scan("example.com", MagicMock())
+        _interactive_scan("example.com", console)
 
     assert mock_scan.call_args[1]["exclude"] is None
+    assert "Could not read whitelist.txt" in str(console.print.call_args_list)
 
 
 def test_interactive_scan_ctrl_c_on_network():

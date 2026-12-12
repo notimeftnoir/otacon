@@ -11,7 +11,8 @@ from rich.console import Console
 from rich.markup import escape
 
 from ...permutations.generator import generate as run_generate
-from ...utils.validate import is_valid_domain, normalize_domain, safe_cli_path
+from ...utils.validate import is_valid_domain, normalize_domain
+from ..output import write_text_output
 from ..state import _state
 from .scan import _load_exclusions
 
@@ -50,17 +51,17 @@ def execute_generate(
         console.print(f"\n[muted]... and {len(perms) - limit} more (use --limit 0)[/muted]")
 
     if output:
-        target_path = safe_cli_path(str(output))
-        if not target_path:
-            console.print(f"[danger]Error: unsafe path: {escape(str(output))}[/danger]")
+        try:
+            target_path = write_text_output(output, "\n".join(p.domain for p in perms) + "\n")
+        except OSError as exc:
+            console.print(f"[danger]Error saving wordlist: {escape(str(exc))}[/danger]")
+            raise typer.Exit(1) from exc
         else:
-            try:
-                dest = Path(target_path)
-                dest.parent.mkdir(parents=True, exist_ok=True)
-                dest.write_text("\n".join(p.domain for p in perms) + "\n", encoding="utf-8")
-                console.print(f"[ok]→ Wordlist saved:[/ok] [url]{escape(target_path)}[/url]")
-            except OSError as exc:
-                console.print(f"[danger]Error saving wordlist: {escape(str(exc))}[/danger]")
+            if target_path is None:
+                console.print(f"[danger]Error: unsafe path: {escape(str(output))}[/danger]")
+                raise typer.Exit(1)
+            else:
+                console.print(f"[ok]→ Wordlist saved:[/ok] [url]{escape(str(target_path))}[/url]")
 
     if quiet and not output:
         sys.stdout.write(json.dumps([p.domain for p in perms]) + "\n")

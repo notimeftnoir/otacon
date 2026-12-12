@@ -11,7 +11,7 @@ from rich.markup import escape
 
 from ...core.models import ScanReport
 from ...diff import compute_diff, render_diff
-from ...utils.validate import safe_cli_path
+from ..output import write_text_output
 from ..state import _state
 
 
@@ -49,15 +49,16 @@ def execute_diff(
         render_diff(diff_result, console)
 
     if json_out is not None:
-        safe_path = safe_cli_path(str(json_out))
-        if not safe_path:
+        try:
+            safe_path = write_text_output(json_out, diff_result.model_dump_json(indent=2))
+        except OSError as exc:
+            console.print(f"[danger]Error saving diff report: {escape(str(exc))}[/danger]")
+            raise typer.Exit(1) from exc
+        if safe_path is None:
             console.print(f"[danger]Error: unsafe output path: {escape(str(json_out))}[/danger]")
             raise typer.Exit(1)
-        dest = Path(safe_path)
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        dest.write_text(diff_result.model_dump_json(indent=2), encoding="utf-8")
         if not quiet:
-            console.print(f"[ok]→ Diff report saved:[/ok] [url]{escape(safe_path)}[/url]\n")
+            console.print(f"[ok]→ Diff report saved:[/ok] [url]{escape(str(safe_path))}[/url]\n")
 
     if fail_on_threats and diff_result.has_critical_threat:
         if not quiet:

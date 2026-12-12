@@ -5,7 +5,6 @@ from __future__ import annotations
 import json
 import sys
 from pathlib import Path
-from typing import Any
 
 import typer
 from rich.console import Console
@@ -26,9 +25,21 @@ from ...utils.validate import (
     is_valid_domain,
     normalize_domain,
     parse_domain_list,
-    safe_cli_path,
 )
+from ..output import write_text_output
 from ..state import _state
+
+
+def _read_input_file(file: Path, label: str) -> str:
+    """Reads a UTF-8 CLI input file and reports consistent argument errors."""
+    try:
+        return file.read_text(encoding="utf-8")
+    except FileNotFoundError as exc:
+        raise typer.BadParameter(f"{label} not found: {file}") from exc
+    except UnicodeError as exc:
+        raise typer.BadParameter(f"{label} must be valid UTF-8: {file}") from exc
+    except OSError as exc:
+        raise typer.BadParameter(f"cannot read {label}: {file}") from exc
 
 
 def _load_exclusions(raw: str | None, file: Path | None) -> set[str]:
@@ -36,26 +47,14 @@ def _load_exclusions(raw: str | None, file: Path | None) -> set[str]:
     if raw:
         out.update(normalize_domain(d) for d in raw.split(",") if d.strip())
     if file:
-        try:
-            content = file.read_text(encoding="utf-8")
-        except FileNotFoundError as exc:
-            raise typer.BadParameter(f"exclude-file not found: {file}") from exc
-        except OSError as exc:
-            raise typer.BadParameter(f"cannot read exclude-file: {file}") from exc
-
-        out.update(parse_domain_list(content))
+        out.update(parse_domain_list(_read_input_file(file, "exclude-file")))
     return out
 
 
 def _load_domains(raw: list[str], file: Path | None) -> list[str]:
     all_input: list[str] = list(raw)
     if file:
-        try:
-            content = file.read_text(encoding="utf-8")
-        except FileNotFoundError as exc:
-            raise typer.BadParameter(f"domains-file not found: {file}") from exc
-        except OSError as exc:
-            raise typer.BadParameter(f"cannot read domains-file: {file}") from exc
+        content = _read_input_file(file, "domains-file")
         for line in content.splitlines():
             entry = line.strip()
             if entry and not entry.startswith("#"):
@@ -142,21 +141,20 @@ def _print_next_steps(
     active_console.print()
 
 
-def _safe_write_report(path: Path, content: str, label: str, console: Console) -> None:
+def _safe_write_report(path: Path, content: str, label: str, console: Console) -> bool:
     """Writes a report payload after validating that the destination path is safe."""
-    target_path = safe_cli_path(str(path))
-    if not target_path:
+    try:
+        target_path = write_text_output(path, content)
+    except OSError as exc:
+        console.print(f"[danger]Error saving {label}: {escape(str(exc))}[/danger]")
+        return False
+    if target_path is None:
         console.print(
             f"[danger]Error: refusing to write to unsafe path: {escape(str(path))}[/danger]"
         )
-        return
-    try:
-        dest = Path(target_path)
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        dest.write_text(content, encoding="utf-8")
-        console.print(f"[ok]→ {label} saved:[/ok] [url]{escape(target_path)}[/url]")
-    except OSError as exc:
-        console.print(f"[danger]Error saving {label}: {escape(str(exc))}[/danger]")
+        return False
+    console.print(f"[ok]→ {label} saved:[/ok] [url]{escape(str(target_path))}[/url]")
+    return True
 
 
 def _write_reports(
@@ -167,14 +165,19 @@ def _write_reports(
     md_out: Path | None,
     csv_out: Path | None,
     html_out: Path | None,
-) -> None:
-    """Writes requested JSON, Markdown, CSV, and HTML reports to disk."""
+) -> bool:
+    """Writes requested JSON, Markdown, CSV, and HTML reports to disk.
+
+    Returns True when every requested report was written cleanly, False if any
+    write was refused or failed.
+    """
     multi = len(all_reports) > 1
     single_rpt = next(iter(all_reports.values()))
+    all_ok = True
 
     if json_out:
         content = aggregate_json(all_reports) if multi else to_json(single_rpt)
-        _safe_write_report(json_out, content, "JSON", console)
+        all_ok = _safe_write_report(json_out, content, "JSON", console) and all_ok
 
     if md_out:
         if multi:
@@ -183,7 +186,9 @@ def _write_reports(
                 "use --json or --html.[/muted]"
             )
         else:
-            _safe_write_report(md_out, to_markdown(single_rpt), "Markdown", console)
+            all_ok = (
+                _safe_write_report(md_out, to_markdown(single_rpt), "Markdown", console) and all_ok
+            )
 
     if csv_out:
         if multi:
@@ -192,11 +197,13 @@ def _write_reports(
                 "use --json or --html.[/muted]"
             )
         else:
-            _safe_write_report(csv_out, to_csv(single_rpt), "CSV", console)
+            all_ok = _safe_write_report(csv_out, to_csv(single_rpt), "CSV", console) and all_ok
 
     if html_out:
         content = aggregate_html(all_reports) if multi else to_html(single_rpt)
-        _safe_write_report(html_out, content, "HTML", console)
+        all_ok = _safe_write_report(html_out, content, "HTML", console) and all_ok
+
+    return all_ok
 
 
 def _enforce_fail_on(
@@ -279,17 +286,21 @@ def execute_scan(
             + "[/muted]"
         )
 
-        scan_kwargs: dict[str, Any] = {
-            "exclude": exclusions,
-            "quiet": quiet,
-            "weights": weights,
-            "check_whois": not no_whois,
-            "check_dnsbl": not no_dnsbl,
-            "check_ct": not no_ct,
-            "console": console,
-        }
         try:
-            report = run_async(_run_scan(d, concurrency, check_http=not no_http, **scan_kwargs))
+            report = run_async(
+                _run_scan(
+                    d,
+                    concurrency,
+                    check_http=not no_http,
+                    exclude=exclusions,
+                    quiet=quiet,
+                    weights=weights,
+                    check_whois=not no_whois,
+                    check_dnsbl=not no_dnsbl,
+                    check_ct=not no_ct,
+                    console=console,
+                )
+            )
         except KeyboardInterrupt:
             console.print("\n[muted]Interrupted.[/muted]")
             raise typer.Exit(1) from None
@@ -307,7 +318,7 @@ def execute_scan(
     if len(domains) > 1:
         reporters.render_aggregate_summary(all_reports, scan_errors, console)
 
-    _write_reports(
+    output_failed = not _write_reports(
         all_reports,
         console,
         json_out=json_out,
@@ -329,6 +340,9 @@ def execute_scan(
             aggregate_json(all_reports) if multi else to_json(next(iter(all_reports.values())))
         )
         sys.stdout.write(payload + "\n")
+
+    if output_failed:
+        raise typer.Exit(1)
 
     if fail_on is not None:
         _enforce_fail_on(fail_on, all_reports, scan_errors, console)

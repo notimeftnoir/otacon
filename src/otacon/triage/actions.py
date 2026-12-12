@@ -20,6 +20,7 @@ from ..reporters import console as reporters
 from ..scoring import engine as scoring
 from ..utils.theme import GLYPH_DEFENSIVE
 from ..utils.validate import (
+    is_valid_domain,
     normalize_domain,
     parse_domain_list,
     safe_relative_path,
@@ -133,7 +134,7 @@ def _suggest_defensive_whitelist(report: ScanReport, console: Console) -> None:
             console.print(f"[ok]→ Added {len(new_entries)} domain(s) to {escape(str(path))}[/ok]")
         else:
             console.print("[muted]All already in whitelist.[/muted]")
-    except OSError as exc:
+    except (OSError, UnicodeError) as exc:
         console.print(f"[danger]Error updating whitelist: {escape(str(exc))}[/danger]")
 
 
@@ -185,6 +186,10 @@ def _handle_open(ctx: _ActionContext) -> str:
         f"[muted]Sandbox lookup:[/muted] [url]https://urlscan.io/search/#{quote(ctx.selected.domain)}[/url]"
     )
     if _confirm("Open anyway?") is not True:
+        return _ActionResult.CONTINUE
+    if not is_valid_domain(ctx.selected.domain):
+        safe_dom = escape(ctx.selected.domain)
+        ctx.console.print(f"[danger]Error: refusing to open invalid domain: {safe_dom}[/danger]")
         return _ActionResult.CONTINUE
     webbrowser.open(url)
     ctx.console.print(f"[ok]→ Opened[/ok] [url]{escape(url)}[/url]")
