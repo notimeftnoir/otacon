@@ -95,6 +95,8 @@ class ScanReportSchema(BaseModel):
     dns_failures: int = 0
     probe_failures: int = 0
     dnsbl_refused: bool = False
+    dnsbl_unavailable: bool = False
+    ct_unavailable: bool = False
     options: ScanOptionsSchema = Field(default_factory=ScanOptionsSchema)
     degraded: bool = False
     """Written for readers of the JSON; recomputed from the counters on load."""

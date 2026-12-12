@@ -37,7 +37,7 @@ def generate(domain: str, exclude: set[str] | None = None) -> list[Permutation]:
     base = to_ace(cleaned) or cleaned
     if not is_valid_domain(base):
         return []
-    label, tld = split_domain(domain)
+    label, tld = split_domain(cleaned)
     if not label:
         return []
 

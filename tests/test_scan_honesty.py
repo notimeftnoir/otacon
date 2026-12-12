@@ -7,7 +7,10 @@ to answer, a CI gate that exited 0 on a scan that saw nothing.
 
 from __future__ import annotations
 
+import asyncio
 import json
+from datetime import UTC, datetime
+from unittest.mock import AsyncMock
 
 import pytest
 from typer.testing import CliRunner
@@ -27,12 +30,36 @@ async def test_a_fresh_report_defaults_to_a_full_scan() -> None:
 def test_a_report_without_an_options_field_still_loads() -> None:
     """Reports written before 4.0.0 have no `options` key; they must not fail to open."""
     legacy = '{"target":"example.com","started_at":"2026-01-01T00:00:00Z","results":[]}'
-    assert ScanReport.model_validate_json(legacy).options == ScanOptions()
+    report = ScanReport.model_validate_json(legacy)
+    assert report.options == ScanOptions()
+    assert report.dnsbl_unavailable is False
+    assert report.ct_unavailable is False
+
+
+def test_scan_report_keeps_positional_options_argument_compatible() -> None:
+    options = ScanOptions(http=False)
+    report = ScanReport(
+        "example.com",
+        datetime(2026, 1, 1, tzinfo=UTC),
+        0,
+        [],
+        False,
+        0,
+        0,
+        0,
+        False,
+        options,
+    )
+
+    assert report.options is options
+    assert report.dnsbl_unavailable is False
+    assert report.ct_unavailable is False
 
 
 def _report(options: ScanOptions, **row: object) -> ScanReport:
     base = dict(domain="examp1e.com", kind=PermutationType.HOMOGLYPH, resolves=True)
-    return ScanReport(target="example.com", options=options, results=[DomainResult(**base, **row)])
+    result = DomainResult.model_validate(base | row)
+    return ScanReport(target="example.com", options=options, results=[result])
 
 
 def test_diff_does_not_invent_losses_when_http_was_skipped() -> None:
@@ -134,6 +161,220 @@ async def test_a_real_listing_still_reports_listed() -> None:
 
 
 @pytest.mark.asyncio
+async def test_dnsbl_lookup_failures_reach_scan_health_counters(monkeypatch) -> None:
+    import otacon.net.resolver as resolver_mod
+
+    async def broken(resolver, name, rtype):
+        raise TimeoutError("DNSBL timeout")
+
+    monkeypatch.setattr(resolver_mod, "_query_dns", broken)
+    Resolver = resolver_mod.Resolver
+
+    async with Resolver(check_http=False, check_whois=False) as resolver:
+        assert await resolver._check_dnsbl("evil.com") == (False, None)
+        assert resolver.dns_queries == 2
+        assert resolver.dns_failures == 2
+        assert resolver.dnsbl_unavailable is True
+
+
+@pytest.mark.asyncio
+async def test_dnsbl_timeout_uses_resolver_retry_before_marking_unavailable(monkeypatch) -> None:
+    import aiodns.error
+
+    import otacon.net.resolver as resolver_mod
+
+    asked: dict[str, list[object]] = {}
+    instance = resolver_mod.Resolver(check_http=False, check_whois=False)
+
+    class _Listed:
+        host = "127.0.1.4"
+
+    async def flaky(resolver, name, rtype):
+        asked.setdefault(name, []).append(resolver)
+        if resolver is instance._dns:
+            raise aiodns.error.DNSError(12, "timeout")
+        return [_Listed()]
+
+    monkeypatch.setattr(resolver_mod, "_query_dns", flaky)
+
+    async with instance:
+        assert await instance._check_dnsbl("evil.com") == (
+            True,
+            "Spamhaus DBL (phishing)",
+        )
+
+    assert asked["evil.com.dbl.spamhaus.org"] == [instance._dns, instance._dns_no_edns]
+    assert asked["evil.com.multi.surbl.org"] == [instance._dns, instance._dns_no_edns]
+    assert instance.dns_queries == 2
+    assert instance.dns_failures == 0
+    assert instance.dnsbl_unavailable is False
+
+
+def test_dnsbl_failure_makes_report_degraded_and_json_visible() -> None:
+    report = ScanReport(target="example.com", dnsbl_unavailable=True)
+
+    assert report.degraded is True
+    assert json.loads(report.model_dump_json())["dnsbl_unavailable"] is True
+
+
+def test_ct_failure_makes_report_degraded_and_json_visible() -> None:
+    report = ScanReport(target="example.com", ct_unavailable=True)
+
+    assert report.degraded is True
+    assert json.loads(report.model_dump_json())["ct_unavailable"] is True
+
+
+def test_dnsbl_refusal_makes_report_degraded_and_json_visible() -> None:
+    report = ScanReport(target="example.com", dnsbl_refused=True)
+
+    serialized = json.loads(report.model_dump_json())
+    assert report.degraded is True
+    assert serialized["dnsbl_refused"] is True
+    assert serialized["degraded"] is True
+
+
+def test_console_summary_banner_does_not_call_incomplete_scan_clean() -> None:
+    from otacon.reporters.console import _verdict_banner
+
+    banner = _verdict_banner(ScanReport(target="example.com", ct_unavailable=True))
+
+    assert "incomplete" in banner.plain
+    assert "clean" not in banner.plain
+
+
+def test_fail_on_exits_3_when_reputation_lookup_failed(monkeypatch) -> None:
+    unavailable = ScanReport(target="example.com", total_permutations=10, dnsbl_unavailable=True)
+    assert _gate(monkeypatch, unavailable, "--fail-on", "high") == 3
+
+
+def test_fail_on_exits_3_when_ct_discovery_failed(monkeypatch) -> None:
+    unavailable = ScanReport(target="example.com", total_permutations=10, ct_unavailable=True)
+    assert _gate(monkeypatch, unavailable, "--fail-on", "high") == 3
+
+
+@pytest.mark.asyncio
+async def test_unexpected_ct_exception_marks_complete_scan_incomplete(monkeypatch) -> None:
+    from rich.console import Console
+
+    import otacon.engine.scanner as scanner_mod
+    from otacon.core.models import Permutation
+
+    permutation = Permutation(domain="examp1e.com", kind=PermutationType.TYPO)
+    monkeypatch.setattr(
+        scanner_mod.permutations, "generate", lambda target, exclude=None: [permutation]
+    )
+
+    class _Resolver:
+        target_title = None
+        dns_hijack_detected = False
+        dns_queries = 0
+        dns_failures = 0
+        probe_failures = 0
+        dnsbl_refused = False
+        dnsbl_unavailable = False
+        ct_unavailable = False
+
+        def __init__(self, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc):
+            pass
+
+        async def fetch_ct_domains(self):
+            raise RuntimeError("CT service failed unexpectedly")
+
+        def _record_ct_failure(self, reason):
+            self.ct_unavailable = True
+
+        async def check_one(self, perm):
+            return DomainResult(domain=perm.domain, kind=perm.kind)
+
+    monkeypatch.setattr(scanner_mod, "Resolver", _Resolver)
+
+    report = await scanner_mod.run_scan(
+        "example.com",
+        concurrency=1,
+        check_http=False,
+        console=Console(quiet=True),
+        show_progress=False,
+        check_whois=False,
+        check_dnsbl=False,
+    )
+
+    assert report.ct_unavailable is True
+    assert report.degraded is True
+
+
+@pytest.mark.asyncio
+async def test_cancelling_scan_closes_resolver_after_dns_queries(monkeypatch) -> None:
+    from rich.console import Console
+
+    import otacon.engine.scanner as scanner_mod
+    import otacon.net.resolver as resolver_mod
+    from otacon.core.models import Permutation
+
+    permutation = Permutation(domain="examp1e.com", kind=PermutationType.TYPO)
+    monkeypatch.setattr(
+        scanner_mod.permutations, "generate", lambda target, exclude=None: [permutation]
+    )
+    query_started = asyncio.Event()
+    cancelled_queries = 0
+
+    async def blocked_query(resolver, domain, rtype):
+        nonlocal cancelled_queries
+        query_started.set()
+        try:
+            await asyncio.Future()
+        except asyncio.CancelledError:
+            cancelled_queries += 1
+            raise
+
+    monkeypatch.setattr(resolver_mod, "_query_dns", blocked_query)
+    resolvers = []
+
+    class _TrackingResolver(resolver_mod.Resolver):
+        async def __aenter__(self):
+            await super().__aenter__()
+            self.dns_close = AsyncMock(wraps=self._dns.close)
+            self.dns_no_edns_close = AsyncMock(wraps=self._dns_no_edns.close)
+            self._dns.close = self.dns_close
+            self._dns_no_edns.close = self.dns_no_edns_close
+            resolvers.append(self)
+            return self
+
+    monkeypatch.setattr(scanner_mod, "Resolver", _TrackingResolver)
+    scan_task = asyncio.create_task(
+        scanner_mod.run_scan(
+            "example.com",
+            concurrency=1,
+            check_http=False,
+            console=Console(quiet=True),
+            show_progress=False,
+            check_whois=False,
+            check_dnsbl=False,
+            check_ct=False,
+        )
+    )
+    try:
+        await asyncio.wait_for(query_started.wait(), timeout=1)
+        scan_task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await scan_task
+    finally:
+        if not scan_task.done():
+            scan_task.cancel()
+            await asyncio.gather(scan_task, return_exceptions=True)
+
+    assert cancelled_queries > 0
+    assert len(resolvers) == 1
+    resolvers[0].dns_close.assert_awaited_once()
+    resolvers[0].dns_no_edns_close.assert_awaited_once()
+
+
+@pytest.mark.asyncio
 async def test_a_null_mx_is_not_mail_capability(monkeypatch) -> None:
     """`MX 0 .` says this domain handles no mail. It used to earn +25 for the
     opposite.
@@ -154,12 +395,12 @@ async def test_a_null_mx_is_not_mail_capability(monkeypatch) -> None:
         return [_Rec()] if rtype == "MX" else []
 
     monkeypatch.setattr(resolver_mod.Resolver, "_query", one_null_mx)
-    r = resolver_mod.Resolver(check_http=False, check_whois=False, check_dnsbl=False)
-    result = await r.check_one(Permutation(domain="example.net", kind=PermutationType.TLD_SWAP))
+    async with resolver_mod.Resolver(check_http=False, check_whois=False, check_dnsbl=False) as r:
+        result = await r.check_one(Permutation(domain="example.net", kind=PermutationType.TLD_SWAP))
 
-    assert result.mx_records == ["."], "the published record must survive, readable"
-    assert result.has_mx is False, "a null MX is not a mail server"
-    assert result.is_registered is True, "publishing any MX still proves registration"
+        assert result.mx_records == ["."], "the published record must survive, readable"
+        assert result.has_mx is False, "a null MX is not a mail server"
+        assert result.is_registered is True, "publishing any MX still proves registration"
 
 
 @pytest.mark.asyncio
@@ -175,11 +416,11 @@ async def test_a_real_mx_still_counts(monkeypatch) -> None:
         return [_Rec()] if rtype == "MX" else []
 
     monkeypatch.setattr(resolver_mod.Resolver, "_query", one_real_mx)
-    r = resolver_mod.Resolver(check_http=False, check_whois=False, check_dnsbl=False)
-    result = await r.check_one(Permutation(domain="evil.example", kind=PermutationType.TYPO))
+    async with resolver_mod.Resolver(check_http=False, check_whois=False, check_dnsbl=False) as r:
+        result = await r.check_one(Permutation(domain="evil.example", kind=PermutationType.TYPO))
 
-    assert result.has_mx is True
-    assert result.mx_records == ["mx1.evil.example"]
+        assert result.has_mx is True
+        assert result.mx_records == ["mx1.evil.example"]
 
 
 def test_a_null_mx_earns_no_phishing_points() -> None:
@@ -295,10 +536,10 @@ async def test_mx_and_txt_failures_count_towards_degraded(monkeypatch) -> None:
         raise TimeoutError
 
     monkeypatch.setattr(resolver_mod, "_query_dns", broken)
-    r = resolver_mod.Resolver(check_http=False, check_whois=False, check_dnsbl=False)
-    assert await r._resolve_mx("example.com") == []
-    assert await r._resolve_txt("example.com") == []
-    assert (r.dns_queries, r.dns_failures) == (2, 2)
+    async with resolver_mod.Resolver(check_http=False, check_whois=False, check_dnsbl=False) as r:
+        assert await r._resolve_mx("example.com") == []
+        assert await r._resolve_txt("example.com") == []
+        assert (r.dns_queries, r.dns_failures) == (2, 2)
 
 
 @pytest.mark.asyncio
@@ -310,23 +551,23 @@ async def test_a_probe_that_raises_is_counted(monkeypatch) -> None:
         raise RuntimeError("library break")
 
     monkeypatch.setattr(resolver_mod.Resolver, "_resolve_a", boom)
-    r = resolver_mod.Resolver(check_http=False, check_whois=False, check_dnsbl=False)
-    result = await r.check_one(Permutation(domain="examp1e.com", kind=PermutationType.TYPO))
-    assert result.is_registered is False
-    assert r.probe_failures == 1
+    async with resolver_mod.Resolver(check_http=False, check_whois=False, check_dnsbl=False) as r:
+        result = await r.check_one(Permutation(domain="examp1e.com", kind=PermutationType.TYPO))
+        assert result.is_registered is False
+        assert r.probe_failures == 1
 
 
 @pytest.mark.asyncio
 async def test_one_refusal_marks_the_whole_scan(monkeypatch) -> None:
     import otacon.net.resolver as resolver_mod
 
-    async def refused(domain, resolver, timeout):
+    async def refused(domain, resolver, **kwargs):
         return False, None, True
 
     monkeypatch.setattr(resolver_mod, "check_dnsbl", refused)
-    r = resolver_mod.Resolver(check_http=False)
-    assert await r._check_dnsbl("evil.com") == (False, None)
-    assert r.dnsbl_refused is True
+    async with resolver_mod.Resolver(check_http=False) as r:
+        assert await r._check_dnsbl("evil.com") == (False, None)
+        assert r.dnsbl_refused is True
 
 
 # ---------------------------------------------------------------------------

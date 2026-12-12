@@ -17,6 +17,7 @@ from .content import (
 )
 
 _REDIRECT_MAX = 200
+_BODY_CHUNK_SIZE = 8192
 # Major only: a scan should not need a release to keep its UA honest, and
 # three separate literals had drifted from the release they shipped in.
 USER_AGENT = "Otacon/4 (+domain-monitoring)"
@@ -58,21 +59,33 @@ class HTTPProbeResult(tuple[Any, ...]):
 _EMPTY_PROBE = HTTPProbeResult(None, None, None, None, False, None)
 
 
-async def read_capped_bytes(resp: httpx.Response, limit: int = _MAX_BODY_BYTES) -> bytes:
-    """Streams and bounds raw response bytes to *limit*, preventing decompression bombs."""
-    chunks: list[bytes] = []
-    total = 0
-    async for chunk in resp.aiter_bytes():
-        chunks.append(chunk)
-        total += len(chunk)
-        if total >= limit:
+async def read_capped_bytes(
+    resp: httpx.Response,
+    limit: int = _MAX_BODY_BYTES,
+    *,
+    raw: bool = False,
+) -> bytes:
+    """Streams and bounds response bytes to *limit*, preventing decompression bombs.
+
+    When *raw* is True, streams raw wire bytes via ``aiter_raw`` without
+    decompression (paired with ``Accept-Encoding: identity`` for untrusted hosts).
+    """
+    body = bytearray()
+    iterator = resp.aiter_raw(chunk_size=_BODY_CHUNK_SIZE) if raw else resp.aiter_bytes()
+    async for chunk in iterator:
+        remaining = limit - len(body)
+        body.extend(chunk[:remaining])
+        if len(body) >= limit:
             break
-    return b"".join(chunks)[:limit]
+    return bytes(body)
 
 
 async def read_capped_body(resp: httpx.Response) -> str:
-    """Streams and bounds response body to _MAX_BODY_BYTES preventing decompression bombs."""
-    return (await read_capped_bytes(resp, _MAX_BODY_BYTES)).decode("utf-8", "replace")
+    """Reads bounded identity-encoded text, ignoring compressed bodies to avoid bombs."""
+    content_encoding = resp.headers.get("content-encoding", "identity").strip().lower()
+    if content_encoding not in ("", "identity"):
+        return ""
+    return (await read_capped_bytes(resp, _MAX_BODY_BYTES, raw=True)).decode("utf-8", "replace")
 
 
 def _safe_favicon_url(scheme: str, domain: str, fav_url: str) -> str:
@@ -104,15 +117,25 @@ async def probe_http(
     async def _fetch_favicon(scheme: str, fav_url: str) -> int | None:
         with contextlib.suppress(Exception):
             safe_url = _safe_favicon_url(scheme, domain, fav_url)
-            async with http_client.stream("GET", safe_url, timeout=2.5) as fav_resp:
-                if 200 <= fav_resp.status_code < 300:
-                    data = await read_capped_bytes(fav_resp, _MAX_BODY_BYTES)
+            async with http_client.stream(
+                "GET", safe_url, timeout=2.5, headers={"Accept-Encoding": "identity"}
+            ) as fav_resp:
+                content_encoding = fav_resp.headers.get("content-encoding", "identity")
+                if 200 <= fav_resp.status_code < 300 and content_encoding.strip().lower() in (
+                    "",
+                    "identity",
+                ):
+                    data = await read_capped_bytes(fav_resp, _MAX_BODY_BYTES, raw=True)
                     if data:
                         return shodan_favicon_hash(data)
         return None
 
     async def _get(scheme: str) -> HTTPProbeResult:
-        async with http_client.stream("GET", f"{scheme}://{domain}") as resp:
+        async with http_client.stream(
+            "GET",
+            f"{scheme}://{domain}",
+            headers={"Accept-Encoding": "identity"},
+        ) as resp:
             location = resp.headers.get("location")
             if location is not None:
                 location = _strip_unsafe_chars(location)[:_REDIRECT_MAX]
@@ -146,34 +169,36 @@ async def probe_http(
     https_task = asyncio.create_task(_timed_get("https"))
     http_task = asyncio.create_task(_timed_get("http"))
 
-    done, _ = await asyncio.wait([https_task, http_task], return_when=asyncio.FIRST_COMPLETED)
-    if https_task in done:
-        https_exc = https_task.exception()
-        if https_exc is None:
-            http_task.cancel()
-            with contextlib.suppress(asyncio.CancelledError, Exception):
-                await http_task
-            return https_task.result()
-        if not isinstance(https_exc, _PROBE_ERRORS):
-            http_task.cancel()
-            raise https_exc
-        return await _settle_fallback(http_task)
-
-    http_exc = http_task.exception()
-    if http_exc is None:
-        try:
-            async with asyncio.timeout(grace):
-                return await https_task
-        except _PROBE_ERRORS:
-            if not https_task.done():
-                https_task.cancel()
+    try:
+        done, _ = await asyncio.wait([https_task, http_task], return_when=asyncio.FIRST_COMPLETED)
+        if https_task in done:
+            https_exc = https_task.exception()
+            if https_exc is None:
+                http_task.cancel()
                 with contextlib.suppress(asyncio.CancelledError, Exception):
-                    await https_task
-            return http_task.result()
-    if not isinstance(http_exc, _PROBE_ERRORS):
-        https_task.cancel()
-        raise http_exc
-    return await _settle_fallback(https_task)
+                    await http_task
+                return https_task.result()
+            if not isinstance(https_exc, _PROBE_ERRORS):
+                http_task.cancel()
+                raise https_exc
+            return await _settle_fallback(http_task)
+
+        http_exc = http_task.exception()
+        if http_exc is None:
+            try:
+                async with asyncio.timeout(grace):
+                    return await https_task
+            except _PROBE_ERRORS:
+                return http_task.result()
+        if not isinstance(http_exc, _PROBE_ERRORS):
+            https_task.cancel()
+            raise http_exc
+        return await _settle_fallback(https_task)
+    finally:
+        for task in (https_task, http_task):
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(https_task, http_task, return_exceptions=True)
 
 
 __all__ = [

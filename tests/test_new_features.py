@@ -6,6 +6,9 @@
 
 from __future__ import annotations
 
+import asyncio
+from unittest.mock import AsyncMock, patch
+
 import pytest
 
 from otacon.core.models import DomainResult
@@ -160,11 +163,11 @@ async def test_resolver_dnsbl_mock_hit() -> None:
             return [_Record("127.0.1.4")]
         return []
 
-    r = Resolver()
-    r._dns.query_dns = mock_query  # type: ignore[assignment]
-    listed, source = await r._check_dnsbl("evil.com")
-    assert listed is True
-    assert source == "Spamhaus DBL (phishing)"
+    async with Resolver() as r:
+        r._dns.query_dns = mock_query  # type: ignore[assignment]
+        listed, source = await r._check_dnsbl("evil.com")
+        assert listed is True
+        assert source == "Spamhaus DBL (phishing)"
 
 
 @pytest.mark.asyncio
@@ -172,11 +175,11 @@ async def test_resolver_dnsbl_clean() -> None:
     async def mock_query(domain: str, rtype: str):
         raise RuntimeError("NXDOMAIN")
 
-    r = Resolver()
-    r._dns.query_dns = mock_query  # type: ignore[assignment]
-    listed, source = await r._check_dnsbl("clean.com")
-    assert listed is False
-    assert source is None
+    async with Resolver() as r:
+        r._dns.query_dns = mock_query  # type: ignore[assignment]
+        listed, source = await r._check_dnsbl("clean.com")
+        assert listed is False
+        assert source is None
 
 
 def test_http_probe_result_tuple_compatibility() -> None:
@@ -257,6 +260,78 @@ async def test_fetch_ct_domains_without_exclusion_list_still_drops_the_target() 
 
 
 @pytest.mark.asyncio
+async def test_fetch_ct_domains_reports_unavailable_exclusion_service() -> None:
+    from otacon.ct_logs import fetch_ct_domains
+
+    client = _CTClient(_CRTSH_HITS, [], certspotter_status=500)
+    failures: list[str] = []
+
+    await fetch_ct_domains("target.com", client=client, on_failure=failures.append)  # type: ignore[arg-type]
+
+    assert failures == ["Certspotter returned HTTP 500"]
+
+
+@pytest.mark.asyncio
+async def test_fetch_ct_domains_reports_unexpected_success_payload() -> None:
+    from otacon.ct_logs import fetch_ct_domains
+
+    client = _CTClient({"error": "temporarily unavailable"}, [])
+    failures: list[str] = []
+
+    assert await fetch_ct_domains("target.com", client=client, on_failure=failures.append) == set()  # type: ignore[arg-type]
+    assert failures == ["crt.sh returned an unexpected JSON payload"]
+
+
+@pytest.mark.asyncio
+async def test_fetch_ct_domains_reports_malformed_certificate_entries() -> None:
+    from otacon.ct_logs import fetch_ct_domains
+
+    client = _CTClient([{"name_value": "target-valid.com"}, {}], [{}])
+    failures: list[str] = []
+
+    domains = await fetch_ct_domains("target.com", client=client, on_failure=failures.append)  # type: ignore[arg-type]
+
+    assert domains == {"target-valid.com"}
+    assert failures == [
+        "crt.sh returned a malformed certificate entry",
+        "Certspotter returned a malformed certificate entry",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_fetch_ct_domains_reports_non_string_certificate_names() -> None:
+    from otacon.ct_logs import fetch_ct_domains
+
+    client = _CTClient(
+        [{"name_value": ["target-valid.com", None]}],
+        [{"dns_names": ["target-owned.net", {"unexpected": "value"}]}],
+    )
+    failures: list[str] = []
+
+    domains = await fetch_ct_domains("target.com", client=client, on_failure=failures.append)  # type: ignore[arg-type]
+
+    assert domains == {"target-valid.com"}
+    assert failures == [
+        "crt.sh returned a malformed certificate entry",
+        "Certspotter returned a malformed certificate entry",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_fetch_ct_domains_reports_when_candidate_limit_omits_results() -> None:
+    from otacon.ct_logs import fetch_ct_domains
+
+    hits = [{"name_value": f"target-{index:03}.com"} for index in range(101)]
+    client = _CTClient(hits, [])
+    failures: list[str] = []
+
+    domains = await fetch_ct_domains("target.com", client=client, on_failure=failures.append)  # type: ignore[arg-type]
+
+    assert len(domains) == 100
+    assert any("candidate limit reached" in failure for failure in failures)
+
+
+@pytest.mark.asyncio
 async def test_fetch_ct_domains_skips_labels_too_short_to_search() -> None:
     from otacon.ct_logs import fetch_ct_domains
 
@@ -284,8 +359,34 @@ async def test_fetch_ct_domains_graceful_error_handling() -> None:
         async def aclose(self):
             pass
 
-    domains = await fetch_ct_domains("target.com", client=FailingClient())  # type: ignore[arg-type]
+    failures: list[str] = []
+    domains = await fetch_ct_domains(
+        "target.com", client=FailingClient(), on_failure=failures.append
+    )  # type: ignore[arg-type]
     assert domains == set()
+    assert failures and "crt.sh lookup failed" in failures[0]
+
+
+@pytest.mark.asyncio
+async def test_fetch_ct_domains_preserves_cancellation_when_client_close_fails() -> None:
+    from otacon.ct_logs import fetch_ct_domains
+
+    client = AsyncMock()
+    client.aclose.side_effect = RuntimeError("CT client close failed")
+
+    with (
+        patch("otacon.ct_logs.httpx.AsyncClient", return_value=client),
+        patch(
+            "otacon.ct_logs._label_matches",
+            new_callable=AsyncMock,
+            side_effect=asyncio.CancelledError,
+        ),
+    ):
+        with pytest.raises(asyncio.CancelledError) as raised:
+            await fetch_ct_domains("target.com")
+
+    client.aclose.assert_awaited_once()
+    assert any("CT client close failed" in note for note in raised.value.__notes__)
 
 
 # ---------------------------------------------------------------------------
@@ -295,36 +396,34 @@ async def test_fetch_ct_domains_graceful_error_handling() -> None:
 
 @pytest.mark.asyncio
 async def test_resolver_email_security_dmarc_enforced() -> None:
-    r = Resolver()
-
     async def mock_resolve_txt(domain: str) -> list[str]:
         if domain.startswith("_dmarc."):
             return ["v=DMARC1; p=reject; rua=mailto:dmarc@target.com"]
         return ["v=spf1 -all"]
 
-    r._resolve_txt = mock_resolve_txt  # type: ignore[assignment]
-    spf, spf_rec, dmarc, policy, spoofable = await r._check_email_security("target.com")
-    assert spf is True
-    assert spf_rec == "v=spf1 -all"
-    assert dmarc is True
-    assert policy == "reject"
-    assert spoofable is False
+    async with Resolver() as r:
+        r._resolve_txt = mock_resolve_txt  # type: ignore[assignment]
+        spf, spf_rec, dmarc, policy, spoofable = await r._check_email_security("target.com")
+        assert spf is True
+        assert spf_rec == "v=spf1 -all"
+        assert dmarc is True
+        assert policy == "reject"
+        assert spoofable is False
 
 
 @pytest.mark.asyncio
 async def test_resolver_email_security_spoofable_none_policy() -> None:
-    r = Resolver()
-
     async def mock_resolve_txt(domain: str) -> list[str]:
         if domain.startswith("_dmarc."):
             return ["v=DMARC1; p=none; rua=mailto:dmarc@target.com"]
         return []
 
-    r._resolve_txt = mock_resolve_txt  # type: ignore[assignment]
-    _spf, _spf_rec, dmarc, policy, spoofable = await r._check_email_security("spoofable.com")
-    assert dmarc is True
-    assert policy == "none"
-    assert spoofable is True
+    async with Resolver() as r:
+        r._resolve_txt = mock_resolve_txt  # type: ignore[assignment]
+        _spf, _spf_rec, dmarc, policy, spoofable = await r._check_email_security("spoofable.com")
+        assert dmarc is True
+        assert policy == "none"
+        assert spoofable is True
 
 
 def test_scoring_mail_spoofable() -> None:

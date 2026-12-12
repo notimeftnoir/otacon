@@ -134,6 +134,14 @@ def test_generate_strips_surrounding_whitespace_from_subdomain_spoofs():
         assert " " not in p.domain
 
 
+def test_generate_normalizes_www_prefix_before_splitting_domain():
+    """The public generator should use the same canonical target as the CLI."""
+    expected = permutations.generate("example.com")
+
+    assert permutations.generate("www.example.com") == expected
+    assert permutations.generate("  www.example.com.  ") == expected
+
+
 def test_no_invalid_dns_chars_in_homoglyphs():
     """Homoglyph variants must not contain @, (, or $ — invalid in DNS labels."""
     perms = permutations.generate("example.com")

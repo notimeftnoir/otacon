@@ -177,6 +177,10 @@ class ScanReport:
     the fact travels with the report.
     """
     options: ScanOptions = field(default_factory=ScanOptions)
+    dnsbl_unavailable: bool = False
+    """True when a DNSBL lookup failed rather than returning a usable answer."""
+    ct_unavailable: bool = False
+    """True when Certificate Transparency discovery returned an incomplete result."""
 
     @property
     def dns_failure_ratio(self) -> float:
@@ -199,8 +203,12 @@ class ScanReport:
         back blank, which reads as "nothing registered here". Above this share,
         the verdict says so instead.
         """
-        return (self.dns_queries > 0 and self.dns_failure_ratio >= DEGRADED_RATIO) or (
-            bool(self.results) and self.probe_failure_ratio >= DEGRADED_RATIO
+        return (
+            self.dnsbl_refused
+            or self.dnsbl_unavailable
+            or self.ct_unavailable
+            or (self.dns_queries > 0 and self.dns_failure_ratio >= DEGRADED_RATIO)
+            or (bool(self.results) and self.probe_failure_ratio >= DEGRADED_RATIO)
         )
 
     @property

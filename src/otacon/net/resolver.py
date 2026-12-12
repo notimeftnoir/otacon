@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import secrets
+from collections.abc import Callable
 from datetime import datetime
 from typing import Any, Literal
 
@@ -103,6 +104,8 @@ class Resolver:
         # True once a reputation list declined to answer rather than
         # saying the domain was clean. See net.dnsbl._REFUSAL_PREFIX.
         self.dnsbl_refused = False
+        self.dnsbl_unavailable = False
+        self.ct_unavailable = False
 
     async def _fetch_target_title(self) -> str | None:
         """Fetches page title and favicon hash of the target domain for cloned-site detection."""
@@ -117,54 +120,105 @@ class Resolver:
             return None
 
     async def __aenter__(self) -> Resolver:
-        # A probe opens three connections, not one: probe_http races HTTP and
-        # HTTPS, and a 2xx answer fetches the favicon as well. Sized at
-        # `concurrency` the pool was a third of what the semaphore admits, so
-        # probes queued for a slot — and at the pool timeout the PoolTimeout
-        # read as "this host serves nothing".
-        pool = self._concurrency * _CONNECTIONS_PER_PROBE
-        transport = _PinnedHTTPTransport(
-            self._ip_pins,
-            verify=False,
-            limits=httpx.Limits(max_connections=pool, max_keepalive_connections=pool),
-        )
-        self._http = httpx.AsyncClient(
-            transport=transport,
-            timeout=_HTTP_TIMEOUT,
-            follow_redirects=False,
-            headers={"User-Agent": USER_AGENT},
-        )
-        # One client for every RDAP lookup in the scan. Built per domain it
-        # meant a fresh TLS handshake to rdap.org for each one, which is the
-        # slowest part of a scan of a busy brand. Redirects are validated and
-        # followed explicitly inside fetch_rdap() rather than blindly by httpx.
-        self._rdap = httpx.AsyncClient(
-            follow_redirects=False,
-            timeout=DEFAULT_RDAP_TIMEOUT,
-            headers={"User-Agent": USER_AGENT},
-        )
-        if self._check_http and self.target:
-            self._target_title = await self._fetch_target_title()
-        return self
+        try:
+            # A probe opens three connections, not one: probe_http races HTTP and
+            # HTTPS, and a 2xx answer fetches the favicon as well. Sized at
+            # `concurrency` the pool was a third of what the semaphore admits, so
+            # probes queued for a slot — and at the pool timeout the PoolTimeout
+            # read as "this host serves nothing".
+            pool = self._concurrency * _CONNECTIONS_PER_PROBE
+            transport = _PinnedHTTPTransport(
+                self._ip_pins,
+                verify=False,
+                limits=httpx.Limits(max_connections=pool, max_keepalive_connections=pool),
+            )
+            self._http = httpx.AsyncClient(
+                transport=transport,
+                timeout=_HTTP_TIMEOUT,
+                follow_redirects=False,
+                headers={"User-Agent": USER_AGENT},
+            )
+            # One client for every RDAP lookup in the scan. Built per domain it
+            # meant a fresh TLS handshake to rdap.org for each one, which is the
+            # slowest part of a scan of a busy brand. Redirects are validated and
+            # followed explicitly inside fetch_rdap() rather than blindly by httpx.
+            self._rdap = httpx.AsyncClient(
+                follow_redirects=False,
+                timeout=DEFAULT_RDAP_TIMEOUT,
+                headers={"User-Agent": USER_AGENT},
+            )
+            if self._check_http and self.target:
+                self._target_title = await self._fetch_target_title()
+            return self
+        except BaseException as initialization_error:
+            try:
+                await self.__aexit__()
+            except BaseException as cleanup_error:
+                initialization_error.add_note(f"Resolver cleanup also failed: {cleanup_error!r}")
+            raise
 
     async def __aexit__(self, *exc: object) -> None:
-        for client in (self._http, self._rdap):
-            if client is not None:
-                await client.aclose()
+        primary_error = exc[1] if len(exc) > 1 and isinstance(exc[1], BaseException) else None
+        failures: list[BaseException] = []
+        if self._wildcard_task is not None:
+            if not self._wildcard_task.done():
+                self._wildcard_task.cancel()
+            try:
+                await asyncio.gather(self._wildcard_task, return_exceptions=True)
+            except BaseException as close_error:
+                failures.append(close_error)
+
+        close_operations = [
+            client.aclose for client in (self._http, self._rdap) if client is not None
+        ]
         # A lookup abandoned by its timeout guard is still running inside
         # c-ares; left open, it answers later into a closed event loop
         # ("Exception ignored from cffi callback ... Event loop is closed").
         # Closing the channel cancels it while the loop is still alive.
-        await self._dns.close()
-        await self._dns_no_edns.close()
+        close_operations.extend((self._dns.close, self._dns_no_edns.close))
+        for close in close_operations:
+            try:
+                await close()
+            except BaseException as close_error:
+                failures.append(close_error)
+
+        if primary_error is not None:
+            for failure in failures:
+                primary_error.add_note(f"Resolver cleanup also failed: {failure!r}")
+            return
+
+        cancellation = next(
+            (failure for failure in failures if isinstance(failure, asyncio.CancelledError)),
+            None,
+        )
+        if cancellation is not None:
+            for failure in failures:
+                if failure is not cancellation:
+                    cancellation.add_note(f"Resolver cleanup also failed: {failure!r}")
+            raise cancellation
+
+        if len(failures) == 1:
+            raise failures[0]
+        if failures:
+            raise BaseExceptionGroup("Failed to close Resolver resources", failures)
 
     async def fetch_ct_domains(self) -> set[str]:
         """Discovers certificates and lookalike domains via Certificate Transparency logs."""
         from ..ct_logs import fetch_ct_domains
 
-        return await fetch_ct_domains(self.target)
+        return await fetch_ct_domains(self.target, on_failure=self._record_ct_failure)
 
-    async def _query(self, domain: str, rtype: str) -> list[Any]:
+    def _record_ct_failure(self, reason: str) -> None:
+        """Marks incomplete Certificate Transparency results without breaking the scan."""
+        self.ct_unavailable = True
+        _log.debug("CT lookup incomplete: %s", reason)
+
+    async def _query(
+        self,
+        domain: str,
+        rtype: str,
+        on_failure: Callable[[BaseException], None] | None = None,
+    ) -> list[Any]:
         """Queries *rtype* for *domain*, counting the lookup and whether it answered.
 
         Every record type goes through here, so a resolver failing on MX, NS or
@@ -198,6 +252,8 @@ class Resolver:
         except Exception as exc:
             if not is_negative_answer(exc):
                 self.dns_failures += 1
+                if on_failure is not None:
+                    on_failure(exc)
             _log.debug("%s lookup failed for %s: %r", rtype, domain, exc)
             return []
 
@@ -244,12 +300,25 @@ class Resolver:
         return [_strip_unsafe_chars(r.host).lower() for r in await self._query(domain, "NS")]
 
     async def _check_dnsbl(self, domain: str) -> tuple[bool, str | None]:
-        listed, source, refused = await check_dnsbl(domain, self._dns, timeout=_DNS_TIMEOUT)
+        listed, source, refused = await check_dnsbl(
+            domain,
+            self._dns,
+            query=self._query_dnsbl,
+        )
         if refused:
             # Sticky for the whole scan: one refusal means the list is not
             # answering this host, so the report must not read as a clean bill.
             self.dnsbl_refused = True
         return listed, source
+
+    async def _query_dnsbl(self, name: str, rtype: str) -> list[Any]:
+        """Runs DNSBL lookups through the resolver's retry and health-accounting path."""
+        return await self._query(name, rtype, on_failure=self._record_dnsbl_failure)
+
+    def _record_dnsbl_failure(self, exc: BaseException) -> None:
+        """Marks non-negative DNSBL lookup failures as unverified scan results."""
+        self.dnsbl_unavailable = True
+        _log.debug("DNSBL lookup failed: %r", exc)
 
     async def _resolve_txt(self, domain: str) -> list[str]:
         out: list[str] = []

@@ -42,6 +42,16 @@ _DNSBL_REFUSED_WARNING = (
     " scan through your own or your ISP's resolver.[/warn]"
 )
 
+_DNSBL_UNAVAILABLE_WARNING = (
+    "[warn]⚠  A reputation-list DNS lookup failed — DNSBL results may be incomplete;"
+    " the scan cannot treat this as a clean reputation result.[/warn]"
+)
+
+_CT_UNAVAILABLE_WARNING = (
+    "[warn]⚠  Certificate Transparency lookup failed — CT discovery may be incomplete;"
+    " the scan cannot treat the missing CT results as proof that no candidates exist.[/warn]"
+)
+
 _LIVE_ROWS = 8
 
 
@@ -158,6 +168,9 @@ async def run_scan(
                             tg.create_task(_worker(ct_perm))
                 except Exception as exc:
                     _log.debug("CT log lookup failed: %r", exc)
+                    record_ct_failure = getattr(resolver, "_record_ct_failure", None)
+                    if callable(record_ct_failure):
+                        record_ct_failure(f"CT discovery failed: {exc}")
 
             if check_ct and hasattr(resolver, "fetch_ct_domains"):
                 tg.create_task(_discover_ct())
@@ -171,6 +184,8 @@ async def run_scan(
         dns_failures = int(getattr(resolver, "dns_failures", 0))
         probe_failures = int(getattr(resolver, "probe_failures", 0))
         dnsbl_refused = bool(getattr(resolver, "dnsbl_refused", False))
+        dnsbl_unavailable = bool(getattr(resolver, "dnsbl_unavailable", False))
+        ct_unavailable = bool(getattr(resolver, "ct_unavailable", False))
 
     results.sort(key=lambda r: (-r.risk_score, r.domain))
     report = ScanReport(
@@ -182,6 +197,8 @@ async def run_scan(
         dns_failures=dns_failures,
         probe_failures=probe_failures,
         dnsbl_refused=dnsbl_refused,
+        dnsbl_unavailable=dnsbl_unavailable,
+        ct_unavailable=ct_unavailable,
         options=ScanOptions(http=check_http, whois=check_whois, dnsbl=check_dnsbl, ct=check_ct),
     )
 
@@ -194,6 +211,10 @@ async def run_scan(
         console.print(_HIJACK_WARNING)
     if report.dnsbl_refused:
         console.print(_DNSBL_REFUSED_WARNING)
+    if report.dnsbl_unavailable:
+        console.print(_DNSBL_UNAVAILABLE_WARNING)
+    if report.ct_unavailable:
+        console.print(_CT_UNAVAILABLE_WARNING)
     return report
 
 

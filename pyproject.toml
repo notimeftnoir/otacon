@@ -5,6 +5,7 @@ description = "Domain impersonation detector — typosquatting, homoglyph & comb
 readme = "README.md"
 requires-python = ">=3.12"
 license = "MIT"
+license-files = ["LICENSE"]
 authors = [{ name = "Gabriel" }]
 keywords = [
     "security", "typosquatting", "osint", "phishing",
@@ -129,6 +130,7 @@ module = [
     "test_reporters",
     "test_resolver",
     "test_scoring",
+    "test_scan_honesty",
     "test_theme",
     "test_validate",
     "test_whois",

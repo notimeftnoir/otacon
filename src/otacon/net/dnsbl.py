@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from collections.abc import Awaitable, Callable
 from typing import Any
 
+from .dns import is_negative_answer
 from .dns import query_records as _query_dns
 
 _log = logging.getLogger("otacon.net.dnsbl")
@@ -32,13 +34,12 @@ _REFUSAL_PREFIX = "127.255.255."
 
 
 async def _check_spamhaus(
-    domain: str, dns_resolver: Any, timeout: float
+    domain: str, query_fn: Callable[[str], Awaitable[list[Any]]]
 ) -> tuple[bool, str | None, bool]:
     """Queries Spamhaus DBL for *domain*."""
     dbl_query = f"{domain}.dbl.spamhaus.org"
     try:
-        async with asyncio.timeout(timeout):
-            records = await _query_dns(dns_resolver, dbl_query, "A")
+        records = await query_fn(dbl_query)
         for r in records:
             ip = getattr(r, "host", str(r))
             if ip.startswith(_REFUSAL_PREFIX):
@@ -57,13 +58,12 @@ async def _check_spamhaus(
 
 
 async def _check_surbl(
-    domain: str, dns_resolver: Any, timeout: float
+    domain: str, query_fn: Callable[[str], Awaitable[list[Any]]]
 ) -> tuple[bool, str | None, bool]:
     """Queries SURBL multi-list for *domain*."""
     surbl_query = f"{domain}.multi.surbl.org"
     try:
-        async with asyncio.timeout(timeout):
-            records = await _query_dns(dns_resolver, surbl_query, "A")
+        records = await query_fn(surbl_query)
         for r in records:
             ip = getattr(r, "host", str(r))
             if ip.startswith(_REFUSAL_PREFIX):
@@ -77,19 +77,38 @@ async def _check_surbl(
 
 
 async def check_dnsbl(
-    domain: str, dns_resolver: Any, timeout: float = 3.0
+    domain: str,
+    dns_resolver: Any,
+    timeout: float = 3.0,
+    on_query: Callable[[], None] | None = None,
+    on_failure: Callable[[BaseException], None] | None = None,
+    query: Callable[[str, str], Awaitable[list[Any]]] | None = None,
 ) -> tuple[bool, str | None, bool]:
     """Queries Spamhaus DBL and SURBL concurrently for *domain*.
 
     Returns (listed, source, refused). ``refused`` is True when a list declined
     to answer, which is not the same as the domain being clean.
     """
+
+    async def _query(name: str) -> list[Any]:
+        try:
+            if query is not None:
+                return await query(name, "A")
+            if on_query is not None:
+                on_query()
+            async with asyncio.timeout(timeout):
+                return await _query_dns(dns_resolver, name, "A")
+        except Exception as exc:
+            if on_failure is not None and not is_negative_answer(exc):
+                on_failure(exc)
+            raise
+
     (
         (dbl_listed, dbl_src, dbl_refused),
         (surbl_listed, surbl_src, surbl_refused),
     ) = await asyncio.gather(
-        _check_spamhaus(domain, dns_resolver, timeout),
-        _check_surbl(domain, dns_resolver, timeout),
+        _check_spamhaus(domain, _query),
+        _check_surbl(domain, _query),
     )
     refused = dbl_refused or surbl_refused
     if dbl_listed:

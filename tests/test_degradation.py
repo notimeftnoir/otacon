@@ -51,37 +51,34 @@ def test_dnserror_without_args_is_not_treated_as_an_answer() -> None:
 async def test_unregistered_domain_does_not_count_as_a_failure(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    r = Resolver(check_http=False)
-
     async def nxdomain(*_a: object, **_k: object) -> object:
         raise aiodns.error.DNSError(4, "Domain name not found")
 
     monkeypatch.setattr("otacon.net.resolver._query_dns", nxdomain)
-    assert await r._query_ips("nope.com", "A") == []
-    assert r.dns_queries == 1
-    assert r.dns_failures == 0
+    async with Resolver(check_http=False) as r:
+        assert await r._query_ips("nope.com", "A") == []
+        assert r.dns_queries == 1
+        assert r.dns_failures == 0
 
 
 @pytest.mark.asyncio
 async def test_library_break_counts_as_a_failure(monkeypatch: pytest.MonkeyPatch) -> None:
     """The exact shape of the aiodns 4 regression."""
-    r = Resolver(check_http=False)
 
     async def broken(*_a: object, **_k: object) -> object:
         raise TypeError("'DNSResult' object is not iterable")
 
     monkeypatch.setattr("otacon.net.resolver._query_dns", broken)
-    assert await r._query_ips("example.com", "A") == []
-    assert r.dns_queries == 1
-    assert r.dns_failures == 1
+    async with Resolver(check_http=False) as r:
+        assert await r._query_ips("example.com", "A") == []
+        assert r.dns_queries == 1
+        assert r.dns_failures == 1
 
 
 @pytest.mark.asyncio
 async def test_successful_lookup_counts_only_as_a_query(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    r = Resolver(check_http=False)
-
     class _Rec:
         host = "1.2.3.4"
 
@@ -89,8 +86,9 @@ async def test_successful_lookup_counts_only_as_a_query(
         return [_Rec()]
 
     monkeypatch.setattr("otacon.net.resolver._query_dns", ok)
-    assert await r._query_ips("example.com", "A") == ["1.2.3.4"]
-    assert (r.dns_queries, r.dns_failures) == (1, 0)
+    async with Resolver(check_http=False) as r:
+        assert await r._query_ips("example.com", "A") == ["1.2.3.4"]
+        assert (r.dns_queries, r.dns_failures) == (1, 0)
 
 
 # ── retrying a timeout without EDNS ─────────────────────────────────────
@@ -117,8 +115,8 @@ class _Rec:
 @pytest.mark.asyncio
 async def test_timeout_is_retried_without_edns(monkeypatch: pytest.MonkeyPatch) -> None:
     # A home router that drops EDNS queries for a name but answers plain ones.
-    r = Resolver(check_http=False)
     asked: list[object] = []
+    r = Resolver(check_http=False)
 
     async def router(resolver: object, *_a: object) -> list[object]:
         asked.append(resolver)
@@ -127,14 +125,14 @@ async def test_timeout_is_retried_without_edns(monkeypatch: pytest.MonkeyPatch) 
         return [_Rec()]
 
     monkeypatch.setattr("otacon.net.resolver._query_dns", router)
-    assert await r._query_ips("example.com", "A") == ["1.2.3.4"]
-    assert asked == [r._dns, r._dns_no_edns]
-    assert (r.dns_queries, r.dns_failures) == (1, 0)
+    async with r:
+        assert await r._query_ips("example.com", "A") == ["1.2.3.4"]
+        assert asked == [r._dns, r._dns_no_edns]
+        assert (r.dns_queries, r.dns_failures) == (1, 0)
 
 
 @pytest.mark.asyncio
 async def test_only_timeouts_are_retried(monkeypatch: pytest.MonkeyPatch) -> None:
-    r = Resolver(check_http=False)
     calls = 0
 
     async def nxdomain(*_a: object) -> list[object]:
@@ -143,21 +141,21 @@ async def test_only_timeouts_are_retried(monkeypatch: pytest.MonkeyPatch) -> Non
         raise aiodns.error.DNSError(4, "Domain name not found")
 
     monkeypatch.setattr("otacon.net.resolver._query_dns", nxdomain)
-    assert await r._query_ips("nope.com", "A") == []
-    assert calls == 1
-    assert (r.dns_queries, r.dns_failures) == (1, 0)
+    async with Resolver(check_http=False) as r:
+        assert await r._query_ips("nope.com", "A") == []
+        assert calls == 1
+        assert (r.dns_queries, r.dns_failures) == (1, 0)
 
 
 @pytest.mark.asyncio
 async def test_timeout_on_both_counts_one_failure(monkeypatch: pytest.MonkeyPatch) -> None:
-    r = Resolver(check_http=False)
-
     async def dead(*_a: object) -> list[object]:
         raise aiodns.error.DNSError(12, "timeout")
 
     monkeypatch.setattr("otacon.net.resolver._query_dns", dead)
-    assert await r._query_ips("example.com", "A") == []
-    assert (r.dns_queries, r.dns_failures) == (1, 1)
+    async with Resolver(check_http=False) as r:
+        assert await r._query_ips("example.com", "A") == []
+        assert (r.dns_queries, r.dns_failures) == (1, 1)
 
 
 # ── the report-level verdict ────────────────────────────────────────────
@@ -189,8 +187,29 @@ def test_degraded_verdict_replaces_the_all_clear() -> None:
     assert style == "warn"
     assert "All clear" not in headline
     assert "Inconclusive" in headline
-    assert "100%" in headline
+    assert "100%" in explanation
     assert "may simply not have been checked" in explanation
+
+
+def test_dnsbl_refusal_is_an_inconclusive_verdict() -> None:
+    report = ScanReport(target="example.com", dnsbl_refused=True)
+
+    style, headline, explanation = _headline(report)
+
+    assert style == "warn"
+    assert "Inconclusive" in headline
+    assert "0% of DNS lookups" not in headline
+    assert "DNSBL was not verified" in explanation
+
+
+def test_ct_failure_verdict_names_ct_instead_of_dns() -> None:
+    report = ScanReport(target="example.com", ct_unavailable=True)
+
+    _style, headline, explanation = _headline(report)
+
+    assert "Inconclusive" in headline
+    assert "0% of DNS lookups" not in headline
+    assert "Certificate Transparency" in explanation
 
 
 def test_healthy_empty_scan_still_reads_as_all_clear() -> None:

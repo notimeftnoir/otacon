@@ -96,44 +96,17 @@ def analyze_html(base_url: str, html_body: str) -> tuple[str | None, bool, str]:
 
 def _parse_title(body: str) -> str | None:
     """Extracts, cleans, and bounds <title> text from an HTML snippet."""
-    if not body:
-        return None
-    parser = _SafeHeadParser()
-    try:
-        parser.feed(body[:_MAX_BODY_BYTES])
-    except Exception:
-        return None
-    raw = "".join(parser.title_parts).strip()
-    if not raw:
-        return None
-    cleaned = _strip_unsafe_chars(html.unescape(" ".join(raw.split())))
-    return cleaned[:_TITLE_MAX] if cleaned else None
+    return analyze_html("https://example.invalid", body)[0]
 
 
 def detect_login_form(body: str) -> bool:
     """Returns True if the HTML body contains an input field for credentials or passwords."""
-    if not body:
-        return False
-    parser = _SafeHeadParser()
-    try:
-        parser.feed(body[:_MAX_BODY_BYTES])
-    except Exception:
-        return False
-    return parser.has_login_form
+    return analyze_html("https://example.invalid", body)[1]
 
 
 def extract_favicon_url(base_url: str, html_body: str) -> str:
     """Extracts the favicon URL from HTML <link> tag or returns default /favicon.ico."""
-    if not html_body:
-        return str(urljoin(base_url, "/favicon.ico"))
-    parser = _SafeHeadParser()
-    try:
-        parser.feed(html_body[:_MAX_BODY_BYTES])
-    except Exception:
-        return str(urljoin(base_url, "/favicon.ico"))
-    if parser.favicon_url:
-        return str(urljoin(base_url, parser.favicon_url))
-    return str(urljoin(base_url, "/favicon.ico"))
+    return analyze_html(base_url, html_body)[2]
 
 
 def mmh3_32(data: bytes, seed: int = 0) -> int:

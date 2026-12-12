@@ -14,7 +14,7 @@ import respx
 from otacon.core.models import Permutation
 from otacon.core.types import PermutationType
 from otacon.net.content import _MAX_BODY_BYTES, _parse_title
-from otacon.net.http import HTTPProbeResult, read_capped_body
+from otacon.net.http import HTTPProbeResult, probe_http, read_capped_body
 from otacon.net.resolver import Resolver
 from otacon.net.tls import _san_covers_host, inspect_cert
 
@@ -137,10 +137,12 @@ class _FakeStreamResp:
         self._total = total
         self._chunk_size = chunk_size
         self.produced = 0
+        self.headers = httpx.Headers()
 
-    async def aiter_bytes(self):
+    async def aiter_raw(self, chunk_size: int | None = None):
+        size = chunk_size or self._chunk_size
         while self.produced < self._total:
-            n = min(self._chunk_size, self._total - self.produced)
+            n = min(size, self._total - self.produced)
             self.produced += n
             yield b"a" * n
 
@@ -161,6 +163,57 @@ async def test_read_capped_small_body_intact():
     resp = _FakeStreamResp(100)
     text = await read_capped_body(resp)
     assert text == "a" * 100
+
+
+@pytest.mark.asyncio
+async def test_probe_http_streams_and_caps_favicon_response():
+    from otacon.net.content import shodan_favicon_hash
+
+    class _TrackingStream(httpx.AsyncByteStream):
+        def __init__(self) -> None:
+            self.produced = 0
+
+        async def __aiter__(self):
+            while self.produced < 50 * 1024 * 1024:
+                self.produced += 8192
+                yield b"f" * 8192
+
+        async def aclose(self) -> None:
+            pass
+
+    class _BytesStream(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            yield b'<link rel="icon" href="/favicon.ico">'
+
+        async def aclose(self) -> None:
+            pass
+
+    favicon_stream = _TrackingStream()
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.scheme == "https":
+            raise httpx.ConnectError("HTTPS unavailable", request=request)
+        if request.url.path == "/":
+            return httpx.Response(200, stream=_BytesStream())
+        return httpx.Response(200, stream=favicon_stream)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        result = await probe_http("example.com", client)
+
+    assert result.favicon_hash == shodan_favicon_hash(b"f" * _MAX_BODY_BYTES)
+    assert favicon_stream.produced == _MAX_BODY_BYTES
+
+
+@pytest.mark.asyncio
+async def test_read_capped_body_skips_compressed_response():
+    class _CompressedResponse:
+        headers = httpx.Headers({"content-encoding": "gzip"})
+
+        async def aiter_raw(self, chunk_size: int | None = None):
+            raise AssertionError("compressed content must not be read or decompressed")
+            yield b""
+
+    assert await read_capped_body(_CompressedResponse()) == ""  # type: ignore[arg-type]
 
 
 # ---------------------------------------------------------------------------
@@ -202,43 +255,40 @@ async def test_whois_lookups_share_one_rdap_client():
 async def test_slow_answer_within_retries_is_not_a_failure():
     # A resolver that drops the first try answers after one c-ares timeout;
     # the outer guard once cut that off at _DNS_TIMEOUT and counted a failure.
-    r = Resolver()
-
     async def slow(resolver, domain, rtype):
         await asyncio.sleep(0.02)
         return ["1.2.3.4"]
 
-    with (
-        patch("otacon.net.resolver._DNS_TIMEOUT", 0.01),
-        patch("otacon.net.resolver._DNS_DEADLINE", 1.0),
-        patch("otacon.net.resolver._query_dns", side_effect=slow),
-    ):
-        assert await r._query("example.com", "A") == ["1.2.3.4"]
-    assert r.dns_failures == 0
+    async with Resolver() as r:
+        with (
+            patch("otacon.net.resolver._DNS_TIMEOUT", 0.01),
+            patch("otacon.net.resolver._DNS_DEADLINE", 1.0),
+            patch("otacon.net.resolver._query_dns", side_effect=slow),
+        ):
+            assert await r._query("example.com", "A") == ["1.2.3.4"]
+        assert r.dns_failures == 0
 
 
 @pytest.mark.asyncio
 async def test_resolve_a_merges_a_and_aaaa():
-    r = Resolver()
-
     async def fake_query(domain: str, rtype: str):
         return ["1.2.3.4"] if rtype == "A" else ["2001:db8::1"]
 
-    with patch.object(r, "_query_ips", side_effect=fake_query):
-        ips = await r._resolve_a("example.com")
-    assert ips == ["1.2.3.4", "2001:db8::1"]
+    async with Resolver() as r:
+        with patch.object(r, "_query_ips", side_effect=fake_query):
+            ips = await r._resolve_a("example.com")
+        assert ips == ["1.2.3.4", "2001:db8::1"]
 
 
 @pytest.mark.asyncio
 async def test_resolve_a_ipv6_only():
-    r = Resolver()
-
     async def fake_query(domain: str, rtype: str):
         return [] if rtype == "A" else ["2001:db8::1"]
 
-    with patch.object(r, "_query_ips", side_effect=fake_query):
-        ips = await r._resolve_a("example.com")
-    assert ips == ["2001:db8::1"]
+    async with Resolver() as r:
+        with patch.object(r, "_query_ips", side_effect=fake_query):
+            ips = await r._resolve_a("example.com")
+        assert ips == ["2001:db8::1"]
 
 
 # ---------------------------------------------------------------------------
@@ -605,6 +655,52 @@ async def test_probe_http_cancels_http_when_https_succeeds_fast():
 
 
 @pytest.mark.asyncio
+async def test_probe_http_cancels_both_requests_when_caller_is_cancelled():
+    entered_both = asyncio.Event()
+    release_requests = asyncio.Event()
+    request_tasks: list[asyncio.Task] = []
+    cancelled_requests = 0
+
+    class _Response:
+        def __init__(self) -> None:
+            self.status_code = 404
+            self.headers = {}
+
+    class _Stream:
+        async def __aenter__(self):
+            nonlocal cancelled_requests
+            task = asyncio.current_task()
+            assert task is not None
+            request_tasks.append(task)
+            if len(request_tasks) == 2:
+                entered_both.set()
+            try:
+                await release_requests.wait()
+            except asyncio.CancelledError:
+                cancelled_requests += 1
+                raise
+            return _Response()
+
+        async def __aexit__(self, *exc):
+            return False
+
+    class _Client:
+        def stream(self, *args, **kwargs):
+            return _Stream()
+
+    probe_task = asyncio.create_task(probe_http("example.com", _Client()))
+    try:
+        await asyncio.wait_for(entered_both.wait(), timeout=1)
+        probe_task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await probe_task
+        assert cancelled_requests == 2
+    finally:
+        release_requests.set()
+        await asyncio.gather(*request_tasks, return_exceptions=True)
+
+
+@pytest.mark.asyncio
 async def test_probe_http_both_fail_returns_none_tuple():
     async with Resolver() as r:
         with respx.mock(assert_all_called=False) as mock_router:
@@ -684,8 +780,12 @@ async def test_probe_http_caps_location_header_length():
 @pytest.mark.asyncio
 async def test_probe_http_outside_context_manager_raises():
     r = Resolver()
-    with pytest.raises(RuntimeError):
-        await r._probe_http("x.example.com")
+    try:
+        with pytest.raises(RuntimeError):
+            await r._probe_http("x.example.com")
+    finally:
+        await r._dns.close()
+        await r._dns_no_edns.close()
 
 
 @pytest.mark.asyncio
@@ -992,40 +1092,40 @@ def test_pinned_http_transport_wires_backend_into_pool():
 
 @pytest.mark.asyncio
 async def test_query_ips_returns_hosts_from_records():
-    r = Resolver()
     records = [MagicMock(host="1.2.3.4"), MagicMock(host="1.2.3.5")]
-    with patch.object(r._dns, "query_dns", new_callable=AsyncMock, return_value=records):
-        ips = await r._query_ips("example.com", "A")
-    assert ips == ["1.2.3.4", "1.2.3.5"]
+    async with Resolver() as r:
+        with patch.object(r._dns, "query_dns", new_callable=AsyncMock, return_value=records):
+            ips = await r._query_ips("example.com", "A")
+        assert ips == ["1.2.3.4", "1.2.3.5"]
 
 
 @pytest.mark.asyncio
 async def test_query_ips_swallows_any_exception():
-    r = Resolver()
-    with patch.object(
-        r._dns, "query_dns", new_callable=AsyncMock, side_effect=RuntimeError("boom")
-    ):
-        ips = await r._query_ips("example.com", "AAAA")
-    assert ips == []
+    async with Resolver() as r:
+        with patch.object(
+            r._dns, "query_dns", new_callable=AsyncMock, side_effect=RuntimeError("boom")
+        ):
+            ips = await r._query_ips("example.com", "AAAA")
+        assert ips == []
 
 
 @pytest.mark.asyncio
 async def test_resolve_mx_returns_hosts_from_records():
-    r = Resolver()
     records = [MagicMock(host="mail.example.com")]
-    with patch.object(r._dns, "query_dns", new_callable=AsyncMock, return_value=records):
-        mx = await r._resolve_mx("example.com")
-    assert mx == ["mail.example.com"]
+    async with Resolver() as r:
+        with patch.object(r._dns, "query_dns", new_callable=AsyncMock, return_value=records):
+            mx = await r._resolve_mx("example.com")
+        assert mx == ["mail.example.com"]
 
 
 @pytest.mark.asyncio
 async def test_resolve_mx_swallows_any_exception():
-    r = Resolver()
-    with patch.object(
-        r._dns, "query_dns", new_callable=AsyncMock, side_effect=RuntimeError("boom")
-    ):
-        mx = await r._resolve_mx("example.com")
-    assert mx == []
+    async with Resolver() as r:
+        with patch.object(
+            r._dns, "query_dns", new_callable=AsyncMock, side_effect=RuntimeError("boom")
+        ):
+            mx = await r._resolve_mx("example.com")
+        assert mx == []
 
 
 # ---------------------------------------------------------------------------
@@ -1037,18 +1137,50 @@ async def test_resolve_mx_swallows_any_exception():
 
 @pytest.mark.asyncio
 async def test_probe_wildcard_detects_hijacking_resolver():
-    r = Resolver()
-    with patch.object(r, "_resolve_a", new_callable=AsyncMock, return_value=["203.0.113.50"]):
-        ips = await r._probe_wildcard()
-    assert ips == frozenset({"203.0.113.50"})
+    async with Resolver() as r:
+        with patch.object(r, "_resolve_a", new_callable=AsyncMock, return_value=["203.0.113.50"]):
+            ips = await r._probe_wildcard()
+        assert ips == frozenset({"203.0.113.50"})
 
 
 @pytest.mark.asyncio
 async def test_probe_wildcard_clean_resolver_returns_empty():
-    r = Resolver()
-    with patch.object(r, "_resolve_a", new_callable=AsyncMock, return_value=[]):
-        ips = await r._probe_wildcard()
-    assert ips == frozenset()
+    async with Resolver() as r:
+        with patch.object(r, "_resolve_a", new_callable=AsyncMock, return_value=[]):
+            ips = await r._probe_wildcard()
+        assert ips == frozenset()
+
+
+@pytest.mark.asyncio
+async def test_exit_cancels_and_joins_wildcard_probe():
+    resolver = Resolver(check_http=False)
+    await resolver.__aenter__()
+    probe_started = asyncio.Event()
+
+    async def blocked_probe() -> frozenset[str]:
+        probe_started.set()
+        await asyncio.Future()
+        return frozenset()
+
+    resolver._probe_wildcard = blocked_probe  # type: ignore[method-assign]
+    waiter = asyncio.create_task(resolver._wildcard_ips())
+    try:
+        await asyncio.wait_for(probe_started.wait(), timeout=1)
+        wildcard_task = resolver._wildcard_task
+        assert wildcard_task is not None
+
+        await resolver.__aexit__()
+
+        assert wildcard_task.cancelled()
+        with pytest.raises(asyncio.CancelledError):
+            await waiter
+    finally:
+        for task in (waiter, resolver._wildcard_task):
+            if task is not None and not task.done():
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+        await resolver._dns.close()
+        await resolver._dns_no_edns.close()
 
 
 # ---------------------------------------------------------------------------
@@ -1079,17 +1211,90 @@ async def test_target_title_property_is_read_only():
     """Callers (scoring, the scan loop) consume target_title but must not set it —
     the resolver owns the fetch. Async because constructing a Resolver builds an
     aiodns resolver, which needs a running loop."""
-    r = Resolver(target="example.com")
-    with pytest.raises(AttributeError):
-        r.target_title = "spoofed"  # type: ignore[misc]
+    async with Resolver(target="example.com") as r:
+        with pytest.raises(AttributeError):
+            r.target_title = "spoofed"  # type: ignore[misc]
 
 
 @pytest.mark.asyncio
 async def test_fetch_target_title_returns_none_on_exception():
-    r = Resolver(target="example.com")
-    with patch.object(r, "_resolve_a", new_callable=AsyncMock, side_effect=RuntimeError("boom")):
-        title = await r._fetch_target_title()
-    assert title is None
+    async with Resolver(target="example.com") as r:
+        with patch.object(
+            r, "_resolve_a", new_callable=AsyncMock, side_effect=RuntimeError("boom")
+        ):
+            title = await r._fetch_target_title()
+        assert title is None
+
+
+@pytest.mark.asyncio
+async def test_aenter_closes_resources_when_target_fetch_is_cancelled():
+    resolver = Resolver(check_http=True, target="example.com")
+    fetch_started = asyncio.Event()
+
+    async def blocked_fetch():
+        fetch_started.set()
+        await asyncio.Future()
+
+    resolver._fetch_target_title = blocked_fetch  # type: ignore[method-assign]
+    enter_task = asyncio.create_task(resolver.__aenter__())
+    try:
+        await asyncio.wait_for(fetch_started.wait(), timeout=1)
+        assert resolver._http is not None
+        assert resolver._rdap is not None
+
+        http_close = AsyncMock(wraps=resolver._http.aclose)
+        rdap_close = AsyncMock(wraps=resolver._rdap.aclose)
+        dns_close = AsyncMock(wraps=resolver._dns.close)
+        dns_no_edns_close = AsyncMock(wraps=resolver._dns_no_edns.close)
+        resolver._http.aclose = http_close
+        resolver._rdap.aclose = rdap_close
+        resolver._dns.close = dns_close
+        resolver._dns_no_edns.close = dns_no_edns_close
+
+        enter_task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await enter_task
+
+        http_close.assert_awaited_once()
+        rdap_close.assert_awaited_once()
+        dns_close.assert_awaited_once()
+        dns_no_edns_close.assert_awaited_once()
+    finally:
+        if not enter_task.done():
+            enter_task.cancel()
+            await asyncio.gather(enter_task, return_exceptions=True)
+        if resolver._http is not None and not resolver._http.is_closed:
+            await resolver._http.aclose()
+        if resolver._rdap is not None and not resolver._rdap.is_closed:
+            await resolver._rdap.aclose()
+        await resolver._dns.close()
+        await resolver._dns_no_edns.close()
+
+
+@pytest.mark.asyncio
+async def test_aenter_preserves_initialization_error_when_cleanup_fails():
+    resolver = Resolver(check_http=True, target="example.com")
+
+    async def failed_fetch():
+        raise ValueError("target fetch failed")
+
+    resolver._fetch_target_title = failed_fetch  # type: ignore[method-assign]
+
+    with patch("otacon.net.resolver.httpx.AsyncClient") as client_factory:
+        http_client = AsyncMock()
+        rdap_client = AsyncMock()
+        client_factory.side_effect = [http_client, rdap_client]
+        http_client.aclose.side_effect = RuntimeError("HTTP close failed")
+
+        with pytest.raises(ValueError, match="target fetch failed") as raised:
+            await resolver.__aenter__()
+
+        http_client.aclose.assert_awaited_once()
+        rdap_client.aclose.assert_awaited_once()
+        assert any("HTTP close failed" in note for note in raised.value.__notes__)
+
+    await resolver._dns.close()
+    await resolver._dns_no_edns.close()
 
 
 @pytest.mark.asyncio
@@ -1100,6 +1305,100 @@ async def test_exit_closes_the_dns_channel():
         close = AsyncMock()
         r._dns.close = close  # type: ignore[method-assign]
     close.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_exit_closes_remaining_resources_when_a_close_fails():
+    resolver = Resolver(check_http=False)
+    await resolver.__aenter__()
+    assert resolver._http is not None
+    assert resolver._rdap is not None
+
+    http_close_actual = resolver._http.aclose
+    rdap_close_actual = resolver._rdap.aclose
+    dns_close_actual = resolver._dns.close
+    dns_no_edns_close_actual = resolver._dns_no_edns.close
+    http_close = AsyncMock(side_effect=RuntimeError("HTTP close failed"))
+    rdap_close = AsyncMock(wraps=rdap_close_actual)
+    dns_close = AsyncMock(wraps=dns_close_actual)
+    dns_no_edns_close = AsyncMock(wraps=dns_no_edns_close_actual)
+    resolver._http.aclose = http_close
+    resolver._rdap.aclose = rdap_close
+    resolver._dns.close = dns_close
+    resolver._dns_no_edns.close = dns_no_edns_close
+
+    try:
+        with pytest.raises(RuntimeError, match="HTTP close failed"):
+            await resolver.__aexit__()
+
+        http_close.assert_awaited_once()
+        rdap_close.assert_awaited_once()
+        dns_close.assert_awaited_once()
+        dns_no_edns_close.assert_awaited_once()
+    finally:
+        if not resolver._http.is_closed:
+            await http_close_actual()
+        await rdap_close_actual()
+        await dns_close_actual()
+        await dns_no_edns_close_actual()
+
+
+@pytest.mark.asyncio
+async def test_exit_preserves_body_error_when_resource_close_fails():
+    resolver = Resolver(check_http=False)
+    await resolver.__aenter__()
+    assert resolver._http is not None
+    assert resolver._rdap is not None
+    http_close_actual = resolver._http.aclose
+    rdap_close_actual = resolver._rdap.aclose
+    dns_close_actual = resolver._dns.close
+    dns_no_edns_close_actual = resolver._dns_no_edns.close
+    resolver._http.aclose = AsyncMock(side_effect=RuntimeError("HTTP close failed"))
+    resolver._rdap.aclose = AsyncMock(wraps=rdap_close_actual)
+    resolver._dns.close = AsyncMock(wraps=dns_close_actual)
+    resolver._dns_no_edns.close = AsyncMock(wraps=dns_no_edns_close_actual)
+    body_error = ValueError("scan failed")
+
+    try:
+        assert await resolver.__aexit__(ValueError, body_error, None) is None
+        assert any("HTTP close failed" in note for note in body_error.__notes__)
+        resolver._rdap.aclose.assert_awaited_once()
+        resolver._dns.close.assert_awaited_once()
+        resolver._dns_no_edns.close.assert_awaited_once()
+    finally:
+        await http_close_actual()
+        await rdap_close_actual()
+        await dns_close_actual()
+        await dns_no_edns_close_actual()
+
+
+@pytest.mark.asyncio
+async def test_exit_keeps_cancellation_primary_when_another_close_fails():
+    resolver = Resolver(check_http=False)
+    await resolver.__aenter__()
+    assert resolver._http is not None
+    assert resolver._rdap is not None
+    http_close_actual = resolver._http.aclose
+    rdap_close_actual = resolver._rdap.aclose
+    dns_close_actual = resolver._dns.close
+    dns_no_edns_close_actual = resolver._dns_no_edns.close
+    resolver._http.aclose = AsyncMock(side_effect=asyncio.CancelledError)
+    resolver._rdap.aclose = AsyncMock(side_effect=RuntimeError("RDAP close failed"))
+    resolver._dns.close = AsyncMock(wraps=dns_close_actual)
+    resolver._dns_no_edns.close = AsyncMock(wraps=dns_no_edns_close_actual)
+
+    try:
+        with pytest.raises(asyncio.CancelledError) as raised:
+            await resolver.__aexit__()
+        assert any("RDAP close failed" in note for note in raised.value.__notes__)
+        resolver._rdap.aclose.assert_awaited_once()
+        resolver._dns.close.assert_awaited_once()
+        resolver._dns_no_edns.close.assert_awaited_once()
+    finally:
+        await http_close_actual()
+        await rdap_close_actual()
+        await dns_close_actual()
+        await dns_no_edns_close_actual()
 
 
 # ---------------------------------------------------------------------------
