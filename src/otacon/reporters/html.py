@@ -12,6 +12,7 @@ from ..net.whois import format_age
 from ..scoring.engine import count_fresh, get_age_fresh_days, get_age_new_days
 from ..utils.theme import GLYPH_DEFENSIVE, LOGO_DOTS_BOT, LOGO_DOTS_TOP
 from ..utils.validate import parse_redirect
+from ._summary import count_risk_levels, scan_limitations
 
 _CSS = """
 :root {
@@ -253,13 +254,7 @@ def _domain_cell(r: DomainResult) -> str:
 def _chart_svg(rows: list[DomainResult]) -> str:
     if not rows:
         return ""
-    counts = {
-        RiskLevel.CRITICAL: sum(1 for r in rows if r.risk_level == RiskLevel.CRITICAL),
-        RiskLevel.HIGH: sum(1 for r in rows if r.risk_level == RiskLevel.HIGH),
-        RiskLevel.MEDIUM: sum(1 for r in rows if r.risk_level == RiskLevel.MEDIUM),
-        RiskLevel.LOW: sum(1 for r in rows if r.risk_level == RiskLevel.LOW),
-        RiskLevel.SAFE: sum(1 for r in rows if r.risk_level == RiskLevel.SAFE),
-    }
+    counts = count_risk_levels(rows)
     total = len(rows)
     svg_parts = [
         '<svg viewBox="0 0 600 20" class="risk-chart" role="img" aria-label="Risk Distribution">'
@@ -291,38 +286,59 @@ def _chart_svg(rows: list[DomainResult]) -> str:
 
 def _verdict_html(report: ScanReport) -> str:
     registered = report.registered
-    if not registered:
-        return (
+    if not report.degraded and not registered:
+        verdict = (
             '<span class="ok">✓ clean</span> '
             f'<span class="muted">— {report.total_permutations} permutations checked, '
             f"none registered</span>"
         )
-    threats = report.threats
-    crit_count = sum(1 for r in threats if r.risk_level == RiskLevel.CRITICAL)
-    mx_count = sum(1 for r in registered if r.has_mx)
+    elif registered:
+        threats = report.threats
+        crit_count = count_risk_levels(threats)[RiskLevel.CRITICAL]
+        mx_count = sum(1 for r in registered if r.has_mx)
 
-    fresh_count = count_fresh(registered)
-    icon = '<span class="critical">⚠</span>' if crit_count else '<span class="warn">●</span>'
-    crit_cls = "critical" if crit_count else "muted"
-    mx_cls = "danger" if mx_count else "muted"
-    fresh_cls = "critical" if fresh_count else "muted"
+        fresh_count = count_fresh(registered)
+        icon = '<span class="critical">⚠</span>' if crit_count else '<span class="warn">●</span>'
+        crit_cls = "critical" if crit_count else "muted"
+        mx_cls = "danger" if mx_count else "muted"
+        fresh_cls = "critical" if fresh_count else "muted"
+        verdict = (
+            f'{icon} <span class="value">{len(registered)} registered</span>'
+            f' <span class="muted">·</span>'
+            f' <span class="{crit_cls}">crit: {crit_count}</span>'
+            f' <span class="muted">·</span>'
+            f' <span class="{mx_cls}">mx: {mx_count}</span>'
+            f' <span class="muted">·</span>'
+            f' <span class="{fresh_cls}">fresh &lt;{get_age_fresh_days()}d: {fresh_count}</span>'
+        )
+    else:
+        verdict = (
+            '<span class="ok">✓ clean</span> '
+            f'<span class="muted">— {report.total_permutations} permutations checked, '
+            f"none registered</span>"
+        )
+
+    if not report.degraded:
+        return verdict
+
+    limitations = "".join(f"<li>{_h(reason)}</li>" for reason in scan_limitations(report))
     return (
-        f'{icon} <span class="value">{len(registered)} registered</span>'
-        f' <span class="muted">·</span>'
-        f' <span class="{crit_cls}">crit: {crit_count}</span>'
-        f' <span class="muted">·</span>'
-        f' <span class="{mx_cls}">mx: {mx_count}</span>'
-        f' <span class="muted">·</span>'
-        f' <span class="{fresh_cls}">fresh &lt;{get_age_fresh_days()}d: {fresh_count}</span>'
+        '<strong class="warn">⚠ Inconclusive — scan results may be incomplete.</strong>'
+        f"<ul>{limitations}</ul>" + (f"<p>{verdict}</p>" if registered else "")
     )
 
 
-def _table_html(rows: list[DomainResult], prefix: str = "f") -> str:
+def _table_html(
+    rows: list[DomainResult],
+    prefix: str = "f",
+    empty_message: str = "No registered variants detected.",
+) -> str:
     if not rows:
-        return '<p class="muted">No registered variants detected.</p>'
+        return f'<p class="muted">{_h(empty_message)}</p>'
 
-    crit_count = sum(1 for r in rows if r.risk_level == RiskLevel.CRITICAL)
-    high_count = sum(1 for r in rows if r.risk_level == RiskLevel.HIGH)
+    counts = count_risk_levels(rows)
+    crit_count = counts[RiskLevel.CRITICAL]
+    high_count = counts[RiskLevel.HIGH]
     threats_count = sum(1 for r in rows if r.risk_level != RiskLevel.SAFE)
     mx_count = sum(1 for r in rows if r.has_mx)
 
@@ -423,9 +439,10 @@ def to_html(report: ScanReport) -> str:
     rows = sorted(report.registered, key=lambda r: r.risk_score, reverse=True)
     threats = report.threats
     registered = report.registered
-    med = sum(1 for r in threats if r.risk_level == RiskLevel.MEDIUM)
-    high = sum(1 for r in threats if r.risk_level == RiskLevel.HIGH)
-    crit = sum(1 for r in threats if r.risk_level == RiskLevel.CRITICAL)
+    threat_counts = count_risk_levels(threats)
+    med = threat_counts[RiskLevel.MEDIUM]
+    high = threat_counts[RiskLevel.HIGH]
+    crit = threat_counts[RiskLevel.CRITICAL]
     defensive = sum(1 for r in registered if r.is_likely_defensive)
 
     sep = ' <span class="muted">·</span> '
@@ -452,9 +469,14 @@ def to_html(report: ScanReport) -> str:
         else ""
     )
 
+    empty_message = (
+        "No registered variants were observed in completed checks."
+        if report.degraded
+        else "No registered variants detected."
+    )
     body = (
         f'\n  <div class="verdict">{_verdict_html(report)}</div>\n\n'
-        f"  {_table_html(rows)}\n\n"
+        f"  {_table_html(rows, empty_message=empty_message)}\n\n"
         f"  <footer>\n"
         f"    {sep.join(footer_parts)}\n"
         f"    {defensive_note}\n"
@@ -471,10 +493,11 @@ def aggregate_html(reports: dict[str, ScanReport]) -> str:
     summary_rows = ""
     for domain, report in reports.items():
         registered = report.registered
-        crit = sum(1 for r in report.threats if r.risk_level == RiskLevel.CRITICAL)
-        high = sum(1 for r in report.threats if r.risk_level == RiskLevel.HIGH)
-        med = sum(1 for r in report.threats if r.risk_level == RiskLevel.MEDIUM)
-        low = sum(1 for r in report.threats if r.risk_level == RiskLevel.LOW)
+        counts = count_risk_levels(report.threats)
+        crit = counts[RiskLevel.CRITICAL]
+        high = counts[RiskLevel.HIGH]
+        med = counts[RiskLevel.MEDIUM]
+        low = counts[RiskLevel.LOW]
         summary_rows += (
             f"<tr>"
             f"<td class='value'><a href='#{_h(domain)}'>{_h(domain)}</a></td>"
@@ -504,7 +527,17 @@ def aggregate_html(reports: dict[str, ScanReport]) -> str:
         domain_sections += (
             f'<h2 id="{_h(domain)}">{_h(domain)}</h2>'
             f'<div class="verdict">{_verdict_html(report)}</div>'
-            f"{_table_html(rows, prefix=f'f-{safe_dom}')}"
+            f"{
+                _table_html(
+                    rows,
+                    prefix=f'f-{safe_dom}',
+                    empty_message=(
+                        'No registered variants were observed in completed checks.'
+                        if report.degraded
+                        else 'No registered variants detected.'
+                    ),
+                )
+            }"
         )
 
     meta_line = (

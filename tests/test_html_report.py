@@ -79,6 +79,27 @@ def test_to_html_clean_verdict_when_no_results():
     assert "none registered" in out
 
 
+def test_to_html_does_not_report_clean_when_ct_results_are_incomplete() -> None:
+    report = _report().model_copy(update={"ct_unavailable": True})
+
+    out = to_html(report)
+
+    assert "Inconclusive" in out
+    assert "Certificate Transparency results may be incomplete." in out
+    assert "none registered" not in out
+    assert "No registered variants were observed in completed checks." in out
+
+
+def test_to_html_does_not_report_clean_when_dnsbl_refuses() -> None:
+    report = _report().model_copy(update={"dnsbl_refused": True})
+
+    out = to_html(report)
+
+    assert "Inconclusive" in out
+    assert "DNSBL was not verified." in out
+    assert "none registered" not in out
+
+
 def test_to_html_registered_count_in_verdict():
     r = _result()
     out = to_html(_report(r))

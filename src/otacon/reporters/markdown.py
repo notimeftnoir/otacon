@@ -5,6 +5,7 @@ from __future__ import annotations
 from ..core.models import ScanReport
 from ..core.types import RiskLevel
 from ..scoring.engine import count_fresh, get_age_fresh_days
+from ._summary import count_risk_levels, scan_limitations
 from .console import _signals
 
 
@@ -21,12 +22,15 @@ def _md_code(value: str) -> str:
 
 def _verdict_banner_md(report: ScanReport) -> str:
     """Plain-text verdict summary line for markdown documents."""
+    if report.degraded:
+        return "⚠ **Inconclusive — scan results may be incomplete**"
+
     registered = report.registered
     if not registered:
         return f"✓ **clean** — {report.total_permutations} permutations checked, none registered"
 
     threats = report.threats
-    crit_count = sum(1 for r in threats if r.risk_level == RiskLevel.CRITICAL)
+    crit_count = count_risk_levels(threats)[RiskLevel.CRITICAL]
     mx_count = sum(1 for r in registered if r.has_mx)
     fresh_days = get_age_fresh_days()
     fresh_count = count_fresh(registered)
@@ -48,12 +52,18 @@ def to_markdown(report: ScanReport) -> str:
         f"**Date:** {report.started_at:%Y-%m-%d %H:%M %Z}  ",
         f"**Permutations checked:** {report.total_permutations}  ",
         f"**Registered variants:** {len(report.registered)}",
-        "",
     ]
+    if report.degraded:
+        lines += ["", *(f"- {reason}" for reason in scan_limitations(report))]
+    lines.append("")
 
     threats = report.threats
     if not threats:
-        lines.append("No suspicious registered variants detected.")
+        lines.append(
+            "No suspicious registered variants were observed in completed checks."
+            if report.degraded
+            else "No suspicious registered variants detected."
+        )
         return "\n".join(lines)
 
     lines += [

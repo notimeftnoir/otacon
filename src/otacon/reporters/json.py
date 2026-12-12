@@ -7,6 +7,7 @@ from datetime import UTC, datetime
 
 from ..core.models import ScanReport
 from ..core.types import RiskLevel
+from ._summary import count_risk_levels
 
 
 def to_json(report: ScanReport) -> str:
@@ -16,37 +17,19 @@ def to_json(report: ScanReport) -> str:
 
 def aggregate_json(reports: dict[str, ScanReport]) -> str:
     """Serializes multiple scan reports into an aggregate JSON object with summary statistics."""
+    registered = [result for report in reports.values() for result in report.registered]
+    counts = count_risk_levels(registered)
     payload = {
         "scanned_at": datetime.now(UTC).isoformat(),
         "domains": {
             domain: json.loads(report.model_dump_json()) for domain, report in reports.items()
         },
         "summary": {
-            "total_registered": sum(len(r.registered) for r in reports.values()),
-            "critical": sum(
-                1
-                for r in reports.values()
-                for result in r.registered
-                if result.risk_level == RiskLevel.CRITICAL
-            ),
-            "high": sum(
-                1
-                for r in reports.values()
-                for result in r.registered
-                if result.risk_level == RiskLevel.HIGH
-            ),
-            "medium": sum(
-                1
-                for r in reports.values()
-                for result in r.registered
-                if result.risk_level == RiskLevel.MEDIUM
-            ),
-            "low": sum(
-                1
-                for r in reports.values()
-                for result in r.registered
-                if result.risk_level == RiskLevel.LOW
-            ),
+            "total_registered": len(registered),
+            "critical": counts[RiskLevel.CRITICAL],
+            "high": counts[RiskLevel.HIGH],
+            "medium": counts[RiskLevel.MEDIUM],
+            "low": counts[RiskLevel.LOW],
         },
     }
     return json.dumps(payload, indent=2)

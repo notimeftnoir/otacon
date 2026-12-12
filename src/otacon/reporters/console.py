@@ -16,6 +16,7 @@ from ..net.whois import format_age
 from ..scoring.engine import AGE_FRESH_DAYS, AGE_NEW_DAYS, count_fresh, get_age_fresh_days
 from ..utils.theme import GLYPH_DEFENSIVE
 from ..utils.validate import parse_redirect
+from ._summary import count_risk_levels, scan_limitations
 
 _BAR_STYLE: dict[RiskLevel, str] = {
     RiskLevel.SAFE: "ok",
@@ -150,14 +151,17 @@ def _verdict_banner(report: ScanReport) -> Text:
 
     if not registered:
         t = Text()
-        t.append("✓ clean", style="ok")
-        t.append(
-            f" — {report.total_permutations} permutations checked, none registered",
-            style="muted",
-        )
+        if report.degraded:
+            t.append("⚠ incomplete — some checks did not finish", style="warn")
+        else:
+            t.append("✓ clean", style="ok")
+            t.append(
+                f" — {report.total_permutations} permutations checked, none registered",
+                style="muted",
+            )
         return t
 
-    crit_count = sum(1 for r in threats if r.risk_level == RiskLevel.CRITICAL)
+    crit_count = count_risk_levels(threats)[RiskLevel.CRITICAL]
     mx_count = sum(1 for r in registered if r.has_mx)
     fresh_days = get_age_fresh_days()
     fresh_count = count_fresh(registered)
@@ -175,6 +179,8 @@ def _verdict_banner(report: ScanReport) -> Text:
     t.append(f"mx: {mx_count}", style="danger" if mx_count else "muted")
     t.append(" · ", style="muted")
     t.append(f"fresh <{fresh_days}d: {fresh_count}", style="critical" if fresh_count else "muted")
+    if report.degraded:
+        t.append(" · incomplete", style="warn")
     return t
 
 
@@ -183,17 +189,11 @@ def _headline(report: ScanReport) -> tuple[str, str, str]:
     n, target = len(registered), report.target
     plural = "s" if n != 1 else ""
     if report.degraded:
-        # A broken resolver and a clean brand produce the same empty result, so
-        # this case must never be reported as an all-clear.
-        pct = round(report.dns_failure_ratio * 100)
+        limitations = " ".join(scan_limitations(report))
         return (
             "warn",
-            f"⚠ Inconclusive: {pct}% of DNS lookups for {target} failed",
-            (
-                f"{report.dns_failures} of {report.dns_queries} lookups could not be answered, "
-                "so a domain shown as unregistered may simply not have been checked. "
-                "Re-run with --debug to see why, and treat these results as incomplete."
-            ),
+            f"⚠ Inconclusive: results for {target} are incomplete",
+            f"{limitations} Re-run with --debug to see why, and treat these results as incomplete.",
         )
     if not registered:
         return (
@@ -235,7 +235,7 @@ def _headline(report: ScanReport) -> tuple[str, str, str]:
 
 
 def _distribution(registered: list[DomainResult]) -> Group:
-    counts = {lvl: sum(1 for r in registered if r.risk_level == lvl) for lvl in _LEVELS_DESC}
+    counts = count_risk_levels(registered)
     total = max(len(registered), 1)
     bar, legend = Text(), Text()
     for lvl in _LEVELS_DESC:
@@ -345,24 +345,10 @@ def render_aggregate_summary(
 ) -> None:
     """Prints a multi-domain summary banner after all domains have been scanned."""
     total_registered = sum(len(r.registered) for r in reports.values())
-    total_crit = sum(
-        1
-        for r in reports.values()
-        for result in r.registered
-        if result.risk_level == RiskLevel.CRITICAL
-    )
-    total_high = sum(
-        1
-        for r in reports.values()
-        for result in r.registered
-        if result.risk_level == RiskLevel.HIGH
-    )
-    total_med = sum(
-        1
-        for r in reports.values()
-        for result in r.registered
-        if result.risk_level == RiskLevel.MEDIUM
-    )
+    counts = count_risk_levels(result for r in reports.values() for result in r.registered)
+    total_crit = counts[RiskLevel.CRITICAL]
+    total_high = counts[RiskLevel.HIGH]
+    total_med = counts[RiskLevel.MEDIUM]
 
     t = Text()
     t.append("\nScan complete", style="brand")
@@ -380,9 +366,10 @@ def render_aggregate_summary(
 
     for domain, report in reports.items():
         registered = report.registered
-        crit = sum(1 for r in registered if r.risk_level == RiskLevel.CRITICAL)
-        high = sum(1 for r in registered if r.risk_level == RiskLevel.HIGH)
-        med = sum(1 for r in registered if r.risk_level == RiskLevel.MEDIUM)
+        counts = count_risk_levels(registered)
+        crit = counts[RiskLevel.CRITICAL]
+        high = counts[RiskLevel.HIGH]
+        med = counts[RiskLevel.MEDIUM]
         row = Text()
         row.append(f"  {domain:<35}", style="value")
         row.append(f"{len(registered)} hit{'s' if len(registered) != 1 else ''}", style="muted")

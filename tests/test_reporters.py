@@ -34,6 +34,17 @@ def test_to_markdown_no_threats_contains_clear_message() -> None:
     assert "**Target:** `example.com`" in markdown
 
 
+def test_to_markdown_does_not_report_clean_when_ct_results_are_incomplete() -> None:
+    report = ScanReport(target="example.com", total_permutations=10, ct_unavailable=True)
+
+    markdown = to_markdown(report)
+
+    assert "Inconclusive" in markdown
+    assert "Certificate Transparency results may be incomplete." in markdown
+    assert "none registered" not in markdown
+    assert "completed checks" in markdown
+
+
 def test_to_markdown_includes_detected_threat() -> None:
     result = DomainResult(
         domain="login.example.com",
