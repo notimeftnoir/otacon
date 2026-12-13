@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [5.0.0] — 2026-12-13
+
 ### Removed
 
 - **`otacon tui` is gone**, together with the Textual dependency. 4.0.0 kept it

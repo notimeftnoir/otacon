@@ -21,7 +21,7 @@ from .scoring.engine import count_fresh, score
 try:
     __version__ = version("otacon")
 except PackageNotFoundError:
-    __version__ = "4.0.0"
+    __version__ = "5.0.0"
 
 __all__ = [
     "DomainResult",
