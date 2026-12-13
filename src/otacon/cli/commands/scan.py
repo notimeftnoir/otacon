@@ -12,14 +12,17 @@ from rich.markup import escape
 from rich.table import Table
 
 from ..._asyncutils import run_async
+from ...config import OtaconConfig, load_config, parse_nameservers, parse_proxy_url
 from ...core.models import ScanReport
 from ...core.types import RiskLevel
 from ...engine.scanner import run_scan
+from ...permutations.idn import to_ace
 from ...reporters import console as reporters
 from ...reporters.csv import to_csv
 from ...reporters.html import aggregate_html, to_html
 from ...reporters.json import aggregate_json, to_json
 from ...reporters.markdown import to_markdown
+from ...reporters.sarif import aggregate_sarif, to_sarif
 from ...scoring.config import ScoringWeights
 from ...utils.validate import (
     is_valid_domain,
@@ -70,17 +73,32 @@ def _load_domains(raw: list[str], file: Path | None) -> list[str]:
     return result
 
 
-def _load_weights(file: Path | None) -> ScoringWeights:
+def _load_weights(
+    file: Path | None, base_overrides: dict[str, object] | None = None
+) -> ScoringWeights:
+    merged: dict[str, object] = dict(base_overrides) if base_overrides else {}
     if not file:
-        return ScoringWeights()
+        return ScoringWeights(merged or None)
     try:
         content = file.read_text(encoding="utf-8")
         data = json.loads(content)
-        return ScoringWeights(data)
+        if data is not None:
+            if not isinstance(data, dict):
+                raise TypeError("overrides must be a dict")
+            merged.update(data)
+        return ScoringWeights(merged or None)
     except FileNotFoundError as exc:
         raise typer.BadParameter(f"weights-file not found: {file}") from exc
     except (json.JSONDecodeError, ValueError, TypeError, OSError) as exc:
         raise typer.BadParameter(f"cannot read/parse weights-file: {file}. Error: {exc}") from exc
+
+
+def _load_project_config(config_file: Path | None) -> OtaconConfig:
+    """Loads otacon.toml and translates configuration errors into CLI argument errors."""
+    try:
+        return load_config(config_file)
+    except (FileNotFoundError, ValueError, OSError) as exc:
+        raise typer.BadParameter(str(exc)) from exc
 
 
 async def _run_scan(
@@ -93,6 +111,11 @@ async def _run_scan(
     check_whois: bool = True,
     check_dnsbl: bool = True,
     check_ct: bool = True,
+    check_asn: bool = True,
+    nameservers: list[str] | None = None,
+    extra_keywords: list[str] | None = None,
+    extra_tlds: list[str] | None = None,
+    proxy: str | None = None,
     console: Console | None = None,
 ) -> ScanReport:
     return await run_scan(
@@ -106,6 +129,11 @@ async def _run_scan(
         check_whois=check_whois,
         check_dnsbl=check_dnsbl,
         check_ct=check_ct,
+        check_asn=check_asn,
+        nameservers=nameservers,
+        extra_keywords=extra_keywords,
+        extra_tlds=extra_tlds,
+        proxy=proxy,
     )
 
 
@@ -165,8 +193,9 @@ def _write_reports(
     md_out: Path | None,
     csv_out: Path | None,
     html_out: Path | None,
+    sarif_out: Path | None = None,
 ) -> bool:
-    """Writes requested JSON, Markdown, CSV, and HTML reports to disk.
+    """Writes requested JSON, Markdown, CSV, HTML, and SARIF reports to disk.
 
     Returns True when every requested report was written cleanly, False if any
     write was refused or failed.
@@ -183,7 +212,7 @@ def _write_reports(
         if multi:
             console.print(
                 "[muted]--markdown is not supported for multi-domain scans; "
-                "use --json or --html.[/muted]"
+                "use --json, --html or --sarif.[/muted]"
             )
         else:
             all_ok = (
@@ -194,7 +223,7 @@ def _write_reports(
         if multi:
             console.print(
                 "[muted]--csv is not supported for multi-domain scans; "
-                "use --json or --html.[/muted]"
+                "use --json, --html or --sarif.[/muted]"
             )
         else:
             all_ok = _safe_write_report(csv_out, to_csv(single_rpt), "CSV", console) and all_ok
@@ -202,6 +231,10 @@ def _write_reports(
     if html_out:
         content = aggregate_html(all_reports) if multi else to_html(single_rpt)
         all_ok = _safe_write_report(html_out, content, "HTML", console) and all_ok
+
+    if sarif_out:
+        content = aggregate_sarif(all_reports) if multi else to_sarif(single_rpt)
+        all_ok = _safe_write_report(sarif_out, content, "SARIF", console) and all_ok
 
     return all_ok
 
@@ -254,34 +287,67 @@ def execute_scan(
     exclude_file: Path | None,
     fail_on: str | None,
     weights_file: Path | None,
+    *,
+    sarif_out: Path | None = None,
+    no_asn: bool = False,
+    nameserver: str | None = None,
+    proxy: str | None = None,
+    config_file: Path | None = None,
 ) -> None:
     """Executes domain scans, renders console output, exports reports, and applies CI gates."""
     quiet = _state(ctx).quiet
+    cfg = _load_project_config(config_file)
+
     domains = _load_domains(domain or [], domains_file)
+    if not domains and cfg.domains:
+        domains = _load_domains(cfg.domains, None)
 
     if not domains:
         console.print("[danger]Error: provide at least one domain to scan.[/danger]")
         raise typer.Exit(1)
 
-    exclusions = _load_exclusions(exclude, exclude_file)
-    weights = _load_weights(weights_file)
+    try:
+        resolved_nameservers = (
+            parse_nameservers(nameserver) if nameserver is not None else list(cfg.nameservers)
+        )
+        resolved_proxy = parse_proxy_url(proxy) if proxy is not None else cfg.proxy
+    except ValueError as exc:
+        raise typer.BadParameter(str(exc)) from exc
+
+    exclusions = set(cfg.exclude) | _load_exclusions(exclude, exclude_file)
+    weights = _load_weights(weights_file, cfg.scoring or None)
+
+    effective_concurrency = concurrency
+    concurrency_source = ctx.get_parameter_source("concurrency")
+    if cfg.concurrency is not None and getattr(concurrency_source, "name", None) == "DEFAULT":
+        effective_concurrency = cfg.concurrency
+
+    check_http = False if no_http else (cfg.check_http if cfg.check_http is not None else True)
+    check_whois = False if no_whois else (cfg.check_whois if cfg.check_whois is not None else True)
+    check_dnsbl = False if no_dnsbl else (cfg.check_dnsbl if cfg.check_dnsbl is not None else True)
+    check_ct = False if no_ct else (cfg.check_ct if cfg.check_ct is not None else True)
+    check_asn = False if no_asn else (cfg.check_asn if cfg.check_asn is not None else True)
+    effective_fail_on = fail_on if fail_on is not None else cfg.fail_on
 
     all_reports: dict[str, ScanReport] = {}
     scan_errors: list[str] = []
 
     for d in domains:
-        if not is_valid_domain(d):
+        ace = to_ace(d) or d
+        if not is_valid_domain(ace):
             console.print(f"[warn]⚠ Skipping invalid domain: {escape(d)}[/warn]")
             scan_errors.append(d)
             continue
 
         console.print(f"\n[brand]►[/brand] Scanning [bold white]{escape(d)}[/bold white]")
         console.print(
-            f"  [muted]{'DNS only' if no_http else 'DNS + HTTP/SSL'}"
-            + (" · WHOIS off" if no_whois else " · WHOIS")
-            + (" · DNSBL off" if no_dnsbl else " · DNSBL")
-            + (" · CT off" if no_ct else " · CT")
-            + f" · {concurrency} parallel checks"
+            f"  [muted]{'DNS + HTTP/SSL' if check_http else 'DNS only'}"
+            + (" · WHOIS" if check_whois else " · WHOIS off")
+            + (" · DNSBL" if check_dnsbl else " · DNSBL off")
+            + (" · CT" if check_ct else " · CT off")
+            + (" · ASN" if check_asn else " · ASN off")
+            + (f" · DNS: {escape(','.join(resolved_nameservers))}" if resolved_nameservers else "")
+            + f" · {effective_concurrency} parallel checks"
             + (f" · whitelist: {len(exclusions)}" if exclusions else "")
             + "[/muted]"
         )
@@ -290,14 +356,19 @@ def execute_scan(
             report = run_async(
                 _run_scan(
                     d,
-                    concurrency,
-                    check_http=not no_http,
+                    effective_concurrency,
+                    check_http=check_http,
                     exclude=exclusions,
                     quiet=quiet,
                     weights=weights,
-                    check_whois=not no_whois,
-                    check_dnsbl=not no_dnsbl,
-                    check_ct=not no_ct,
+                    check_whois=check_whois,
+                    check_dnsbl=check_dnsbl,
+                    check_ct=check_ct,
+                    check_asn=check_asn,
+                    nameservers=resolved_nameservers or None,
+                    extra_keywords=cfg.keywords or None,
+                    extra_tlds=cfg.tlds or None,
+                    proxy=resolved_proxy,
                     console=console,
                 )
             )
@@ -325,12 +396,13 @@ def execute_scan(
         md_out=md_out,
         csv_out=csv_out,
         html_out=html_out,
+        sarif_out=sarif_out,
     )
 
     _print_next_steps(
         all_reports,
         html_written=bool(html_out),
-        ci_gated=fail_on is not None,
+        ci_gated=effective_fail_on is not None,
         console=console,
     )
 
@@ -344,8 +416,8 @@ def execute_scan(
     if output_failed:
         raise typer.Exit(1)
 
-    if fail_on is not None:
-        _enforce_fail_on(fail_on, all_reports, scan_errors, console)
+    if effective_fail_on is not None:
+        _enforce_fail_on(effective_fail_on, all_reports, scan_errors, console)
 
 
 __all__ = [

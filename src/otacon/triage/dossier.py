@@ -17,23 +17,34 @@ def _evidence(r: DomainResult) -> list[tuple[str, str, str]]:
     rows: list[tuple[str, str, str]] = []
     if r.resolves:
         rows.append(("Online", ", ".join(r.ip_addresses[:3]), "points to a live server"))
+    if r.asn:
+        asn_fact = f"{r.asn} ({r.asn_org})" if r.asn_org else r.asn
+        rows.append(("Hosting ASN", asn_fact, "autonomous system hosting this IP"))
+    if r.cluster_id:
+        rows.append(("Cluster", r.cluster_id, "shares hosting IP with other lookalikes"))
     if r.has_mx:
         rows.append(
             ("Mail", ", ".join(r.mx_records[:2]), "can send email that looks like it is from you")
         )
-    if r.redirects_to:
+    if r.redirect_chain:
+        rows.append(("Redirects", " → ".join(r.redirect_chain), "observed HTTP redirect chain"))
+    elif r.redirects_to:
         meaning = (
             "sends visitors to your own site, likely yours"
             if r.is_likely_defensive
             else "sends visitors somewhere else"
         )
         rows.append(("Redirect", r.redirects_to, meaning))
-    elif r.http_status is not None:
+    if r.http_status is not None and not (r.redirects_to and not r.page_title):
         title = f'"{r.page_title}"' if r.page_title else f"HTTP {r.http_status}"
         meaning = "a page is up"
         if r.title_similarity is not None and r.title_similarity >= 0.8:
             meaning = "its page title copies yours"
+        elif r.content_similarity is not None and r.content_similarity >= 0.85:
+            meaning = f"HTML/DOM closely matches target ({r.content_similarity:.0%})"
         rows.append(("Website", title, meaning))
+    if r.hotlinks_target:
+        rows.append(("Brand Assets", "hotlinks target domain", "loads resources from your brand"))
     if r.has_ssl:
         age = f", {r.ssl_cert_age_days} days old" if r.ssl_cert_age_days is not None else ""
         rows.append(

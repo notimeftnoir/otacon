@@ -13,7 +13,7 @@ from rich.text import Text
 from ..core.models import DomainResult, ScanReport
 from ..core.types import RiskLevel
 from ..net.whois import format_age
-from ..scoring.engine import AGE_FRESH_DAYS, AGE_NEW_DAYS, count_fresh, get_age_fresh_days
+from ..scoring.engine import count_fresh, get_age_fresh_days, get_age_new_days
 from ..utils.theme import GLYPH_DEFENSIVE
 from ..utils.validate import parse_redirect
 from ._summary import count_risk_levels, scan_limitations
@@ -96,9 +96,9 @@ def _age_cell(age_days: int | None) -> Text:
     label = format_age(age_days)
     if age_days is None:
         return Text(label, style="muted")
-    if age_days < AGE_FRESH_DAYS:
+    if age_days < get_age_fresh_days():
         return Text(label, style="critical")
-    if age_days < AGE_NEW_DAYS:
+    if age_days < get_age_new_days():
         return Text(label, style="warn")
     return Text(label, style="value")
 
@@ -126,12 +126,19 @@ def _domain_cell(result: DomainResult) -> Text:
         t.append(" [DBL]", style="critical")
     if result.favicon_matches_target:
         t.append(" [cloned-favicon]", style="critical")
+    if result.hotlinks_target:
+        t.append(" [hotlinks-brand]", style="critical")
     if result.has_login_form:
         t.append(" [login-form]", style="warn")
     if result.has_mx and result.is_mail_spoofable:
         t.append(" [spoofable-email]", style="warn")
+    if result.cluster_id:
+        t.append(f" [{result.cluster_id}]", style="info")
     t.append("\n")
     t.append(result.kind.value, style="brand.dim")
+    if result.asn:
+        asn_label = f"{result.asn} {result.asn_org}" if result.asn_org else result.asn
+        t.append(f" · {asn_label}", style="muted")
     why = _why(result) if result.risk_level != RiskLevel.SAFE else ""
     if why:
         t.append(f" · {why}", style="muted")

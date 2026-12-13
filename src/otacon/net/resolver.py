@@ -13,6 +13,8 @@ import aiodns
 import httpx
 
 from ..core.models import DomainResult, Permutation
+from ..permutations.idn import to_ace
+from .asn import lookup_asn
 from .content import _MAX_BODY_BYTES, _strip_unsafe_chars
 from .dns import NULL_MX, is_negative_answer, is_timeout
 from .dns import query_records as _query_dns
@@ -67,6 +69,9 @@ class Resolver:
         target: str = "",
         check_whois: bool = True,
         check_dnsbl: bool = True,
+        nameservers: list[str] | None = None,
+        check_asn: bool = True,
+        proxy: str | None = None,
     ) -> None:
         self._concurrency = concurrency
         self._sem = asyncio.Semaphore(concurrency)
@@ -75,19 +80,28 @@ class Resolver:
         self._rdap_sem = asyncio.Semaphore(_RDAP_CONCURRENCY)
         self._whois_sem = asyncio.Semaphore(_WHOIS_CONCURRENCY)
         self._rdap_tld_cache: dict[str, str] = {}
-        self._dns = aiodns.DNSResolver(timeout=_DNS_TIMEOUT, tries=_DNS_TRIES)
+        self._asn_ip_cache: dict[str, tuple[str | None, str | None]] = {}
+        self._asn_org_cache: dict[str, str | None] = {}
+        ns_kwargs: dict[str, Any] = {"nameservers": list(nameservers)} if nameservers else {}
+        self._nameservers: tuple[str, ...] = tuple(nameservers) if nameservers else ()
+        self._dns = aiodns.DNSResolver(timeout=_DNS_TIMEOUT, tries=_DNS_TRIES, **ns_kwargs)
         # Same resolver without EDNS0 (flags=0), asked only after a timeout.
         # Some home routers silently drop EDNS queries for certain names
         # (example.com A: 0/5 with EDNS, 5/5 without) while answering plain
         # ones, so the scan read as degraded on a network that works.
-        self._dns_no_edns = aiodns.DNSResolver(timeout=_DNS_TIMEOUT, tries=_DNS_TRIES, flags=0)
+        self._dns_no_edns = aiodns.DNSResolver(
+            timeout=_DNS_TIMEOUT, tries=_DNS_TRIES, flags=0, **ns_kwargs
+        )
         self._consecutive_double_timeouts = 0
         self._check_http = check_http
         self._check_whois = check_whois
         self._enable_dnsbl = check_dnsbl
+        self._check_asn = check_asn
+        self._proxy = proxy
         self.target = target
         self._target_title: str | None = None
         self._target_favicon_hash: int | None = None
+        self._target_simhash: int | None = None
         self._http: httpx.AsyncClient | None = None
         self._rdap: httpx.AsyncClient | None = None
         self._wildcard_task: asyncio.Task[frozenset[str]] | None = None
@@ -110,9 +124,11 @@ class Resolver:
     async def _fetch_target_title(self) -> str | None:
         """Fetches page title and favicon hash of the target domain for cloned-site detection."""
         try:
-            ips = await self._resolve_a(self.target)
-            _, http_res = await self._probe(self.target, ips)
+            target_host = to_ace(self.target) or self.target
+            ips = await self._resolve_a(target_host)
+            _, http_res = await self._probe(target_host, ips)
             self._target_favicon_hash = getattr(http_res, "favicon_hash", None)
+            self._target_simhash = getattr(http_res, "html_simhash", None)
             title = http_res[3]
             return str(title) if isinstance(title, str) else None
         except Exception as exc:
@@ -127,11 +143,20 @@ class Resolver:
             # probes queued for a slot — and at the pool timeout the PoolTimeout
             # read as "this host serves nothing".
             pool = self._concurrency * _CONNECTIONS_PER_PROBE
-            transport = _PinnedHTTPTransport(
-                self._ip_pins,
-                verify=False,
-                limits=httpx.Limits(max_connections=pool, max_keepalive_connections=pool),
-            )
+            limits = httpx.Limits(max_connections=pool, max_keepalive_connections=pool)
+            transport: httpx.AsyncHTTPTransport
+            if self._proxy:
+                transport = httpx.AsyncHTTPTransport(
+                    proxy=self._proxy,
+                    verify=False,
+                    limits=limits,
+                )
+            else:
+                transport = _PinnedHTTPTransport(
+                    self._ip_pins,
+                    verify=False,
+                    limits=limits,
+                )
             self._http = httpx.AsyncClient(
                 transport=transport,
                 timeout=_HTTP_TIMEOUT,
@@ -146,6 +171,7 @@ class Resolver:
                 follow_redirects=False,
                 timeout=DEFAULT_RDAP_TIMEOUT,
                 headers={"User-Agent": USER_AGENT},
+                proxy=self._proxy,
             )
             if self._check_http and self.target:
                 self._target_title = await self._fetch_target_title()
@@ -206,7 +232,9 @@ class Resolver:
         """Discovers certificates and lookalike domains via Certificate Transparency logs."""
         from ..ct_logs import fetch_ct_domains
 
-        return await fetch_ct_domains(self.target, on_failure=self._record_ct_failure)
+        return await fetch_ct_domains(
+            self.target, on_failure=self._record_ct_failure, proxy=self._proxy
+        )
 
     def _record_ct_failure(self, reason: str) -> None:
         """Marks incomplete Certificate Transparency results without breaking the scan."""
@@ -283,9 +311,19 @@ class Resolver:
         return self._target_title
 
     @property
+    def target_simhash(self) -> int | None:
+        return self._target_simhash
+
+    @property
     def dns_hijack_detected(self) -> bool:
         t = self._wildcard_task
-        return bool(t is not None and t.done() and not t.cancelled() and t.result())
+        return bool(
+            t is not None
+            and t.done()
+            and not t.cancelled()
+            and t.exception() is None
+            and t.result()
+        )
 
     async def _resolve_mx(self, domain: str) -> list[str]:
         """Mail exchanges for *domain*, with a null MX spelled as it is published.
@@ -329,6 +367,43 @@ class Resolver:
             out.append(str(txt))
         return out
 
+    async def _query_optional_txt(self, domain: str) -> list[str]:
+        """Best-effort TXT query for optional enrichment without affecting DNS health counters."""
+        try:
+            async with asyncio.timeout(_DNS_TIMEOUT):
+                records = await _query_dns(self._dns, domain, "TXT")
+        except Exception:
+            return []
+        out: list[str] = []
+        for r in records:
+            txt = getattr(r, "text", "")
+            if isinstance(txt, bytes):
+                txt = txt.decode("utf-8", "replace")
+            out.append(str(txt))
+        return out
+
+    async def _lookup_asn(self, ips: list[str]) -> tuple[str | None, str | None]:
+        """Passively enriches the first public IP with ASN and organization name."""
+        safe_ip = first_safe_ip(ips)
+        if safe_ip is None:
+            return None, None
+        if safe_ip in self._asn_ip_cache:
+            return self._asn_ip_cache[safe_ip]
+        result = await lookup_asn(safe_ip, self._query_optional_txt, self._asn_org_cache)
+        self._asn_ip_cache[safe_ip] = result
+        return result
+
+    async def _pin_redirect_host(self, host: str) -> bool:
+        """Resolves and pins a cross-host HTTP redirect target if it has only safe public IPs."""
+        if host in self._ip_pins:
+            return True
+        ips = await self._resolve_a(host)
+        safe_ip = first_safe_ip(ips)
+        if safe_ip is None:
+            return False
+        self._ip_pins[host] = safe_ip
+        return True
+
     async def _check_email_security(
         self, domain: str
     ) -> tuple[bool, str | None, bool, str | None, bool]:
@@ -342,7 +417,14 @@ class Resolver:
     async def _probe_http(self, domain: str) -> HTTPProbeResult:
         if self._http is None:
             raise RuntimeError("Resolver._probe_http called outside async context manager")
-        return await probe_http(domain, self._http, deadline=_HTTP_DEADLINE, grace=_HTTPS_GRACE)
+        return await probe_http(
+            domain,
+            self._http,
+            deadline=_HTTP_DEADLINE,
+            grace=_HTTPS_GRACE,
+            target_domain=self.target,
+            pin_host=self._pin_redirect_host,
+        )
 
     async def _probe(
         self, domain: str, ips: list[str]
@@ -456,11 +538,16 @@ class Resolver:
             http_status: int | None = None
             server_header: str | None = None
             redirects_to: str | None = None
+            redirect_chain: list[str] = []
             page_title: str | None = None
+            html_simhash: int | None = None
+            hotlinks_target = False
             has_login_form = False
             favicon_hash: int | None = None
             favicon_matches_target = False
             ns_records: list[str] = []
+            asn: str | None = None
+            asn_org: str | None = None
             created_at: datetime | None = None
             age_days: int | None = None
             dnsbl_listed = False
@@ -476,6 +563,7 @@ class Resolver:
             # under their dedicated resource semaphores.
             if is_registered:
                 t_probe = None
+                t_asn = None
 
                 async def _guarded_probe() -> tuple[
                     tuple[bool, str | None, int | None, bool | None], HTTPProbeResult
@@ -487,6 +575,8 @@ class Resolver:
                     if resolves and self._check_http:
                         t_probe = tg.create_task(_guarded_probe())
                     t_enrich = tg.create_task(self._enrich_registered(perm.domain, has_mx))
+                    if self._check_asn and ips:
+                        t_asn = tg.create_task(self._lookup_asn(ips))
 
                 if t_probe is not None:
                     (ssl_ok, issuer, cert_age, san_match), http_res = t_probe.result()
@@ -498,6 +588,9 @@ class Resolver:
                     server_header = http_res[1]
                     redirects_to = http_res[2]
                     page_title = http_res[3]
+                    redirect_chain = list(getattr(http_res, "redirect_chain", []))
+                    html_simhash = getattr(http_res, "html_simhash", None)
+                    hotlinks_target = bool(getattr(http_res, "hotlinks_target", False))
                     has_login_form = getattr(http_res, "has_login_form", False)
                     favicon_hash = getattr(http_res, "favicon_hash", None)
                     if favicon_hash is not None and self._target_favicon_hash is not None:
@@ -515,6 +608,8 @@ class Resolver:
                     dmarc_policy,
                     is_mail_spoofable,
                 ) = t_enrich.result()
+                if t_asn is not None:
+                    asn, asn_org = t_asn.result()
 
             return DomainResult(
                 domain=perm.domain,
@@ -531,8 +626,13 @@ class Resolver:
                 http_status=http_status,
                 server_header=server_header,
                 redirects_to=redirects_to,
+                redirect_chain=redirect_chain,
                 page_title=page_title,
+                html_simhash=html_simhash,
+                hotlinks_target=hotlinks_target,
                 ns_records=ns_records,
+                asn=asn,
+                asn_org=asn_org,
                 created_at=created_at,
                 age_days=age_days,
                 dnsbl_listed=dnsbl_listed,

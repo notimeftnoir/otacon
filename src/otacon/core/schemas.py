@@ -40,14 +40,21 @@ class DomainResultSchema(BaseModel):
     http_status: int | None = None
     server_header: str | None = None
     redirects_to: str | None = None
+    redirect_chain: list[str] = Field(default_factory=list)
 
     page_title: str | None = None
     title_similarity: float | None = None
+    html_simhash: int | None = None
+    content_similarity: float | None = None
+    hotlinks_target: bool = False
 
     created_at: datetime | None = None
     age_days: int | None = None
 
     ns_records: list[str] = Field(default_factory=list)
+    asn: str | None = None
+    asn_org: str | None = None
+    cluster_id: str | None = None
 
     has_spf: bool = False
     spf_record: str | None = None
@@ -79,6 +86,7 @@ class ScanOptionsSchema(BaseModel):
     whois: bool = True
     dnsbl: bool = True
     ct: bool = True
+    asn: bool = True
 
 
 class ScanReportSchema(BaseModel):
@@ -98,5 +106,6 @@ class ScanReportSchema(BaseModel):
     dnsbl_unavailable: bool = False
     ct_unavailable: bool = False
     options: ScanOptionsSchema = Field(default_factory=ScanOptionsSchema)
+    clusters: dict[str, list[str]] = Field(default_factory=dict)
     degraded: bool = False
     """Written for readers of the JSON; recomputed from the counters on load."""

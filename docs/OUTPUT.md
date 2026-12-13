@@ -4,14 +4,15 @@ _[← back to the README](../README.md)_ · [Usage](USAGE.md) · [Scoring](SCORI
 
 ---
 
-One scan, five ways to consume it. Pick the one that fits your workflow:
+One scan, six ways to consume it. Pick the one that fits your workflow:
 
 | Format | Flag | Best for |
 |---|---|---|
-| **Rich terminal table** | *(default)* | Interactive triage — colors, risk bars, live streaming as hits arrive |
-| **JSON** | `--json r.json` | Pipelines, SIEM ingestion, custom analytics. Includes `risk_reasons` for every variant. |
+| **Rich terminal table** | *(default)* | Interactive triage — colors, risk bars, ASN/cluster badges, live streaming as hits arrive |
+| **JSON** | `--json r.json` | Pipelines, SIEM ingestion, custom analytics. Includes `risk_reasons`, `redirect_chain`, `asn`/`asn_org`, `cluster_id`, `clusters`, `content_similarity`, `hotlinks_target`. |
+| **SARIF 2.1.0** | `--sarif r.sarif` | GitHub Code Scanning (`security-severity`, stable `partialFingerprints`) and SIEM/SOAR tools. Supports both single-domain and multi-domain scans. |
 | **Markdown** | `--md r.md` | Paste straight into Jira / GitHub issues / Slack |
-| **HTML** | `--html r.html` | Hand to legal / compliance / management. Self-contained dark-theme file, zero JS (100% CSP-compliant pure-CSS filters, inline SVG risk distribution charts, defanged domain indicators, and urlscan sandbox links). |
+| **HTML** | `--html r.html` | Hand to legal / compliance / management. Self-contained dark-theme file, zero JS (100% CSP-compliant pure-CSS filters, inline SVG risk distribution charts, defanged domain indicators, ASN & cluster badges, and urlscan sandbox links). |
 | **CSV** | `--csv r.csv` | Spreadsheets — registered domains only, formula-injection-safe cells |
 
 You can pass all export flags at once — every format is rendered from the same in-memory report, so they always agree.
@@ -98,7 +99,7 @@ these fields and read back as zero/false.
 A report records which probes it ran, under `options`:
 
 ```json
-"options": { "http": true, "whois": true, "dnsbl": true, "ct": false }
+"options": { "http": true, "whois": true, "dnsbl": true, "ct": false, "asn": true }
 ```
 
 This is what makes two reports comparable. "No MX record" and "MX was never

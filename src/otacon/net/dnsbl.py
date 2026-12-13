@@ -66,10 +66,11 @@ async def _check_surbl(
         records = await query_fn(surbl_query)
         for r in records:
             ip = getattr(r, "host", str(r))
-            if ip.startswith(_REFUSAL_PREFIX):
+            # SURBL returns 127.0.0.1 (bit 1) when queries are blocked/over quota.
+            if ip.startswith(_REFUSAL_PREFIX) or ip == "127.0.0.1":
                 _log.warning("SURBL declined the query for %s (%s)", domain, ip)
                 return False, None, True
-            if ip.startswith("127.0.0.") and ip not in ("127.0.0.1", "127.0.0.254", "127.0.0.255"):
+            if ip.startswith("127.0.0.") and ip not in ("127.0.0.254", "127.0.0.255"):
                 return True, "SURBL (listed)", False
     except Exception as exc:
         _log.debug("SURBL lookup failed for %s: %r", domain, exc)

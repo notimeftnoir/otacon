@@ -49,7 +49,11 @@ async def fetch_domain_age(
                     _, parsed = await asyncwhois.aio_whois(domain)
             raw_created: Any = parsed.get("created")
             if isinstance(raw_created, list):
-                candidates = [d for d in raw_created if isinstance(d, datetime)]
+                candidates = [
+                    d if d.tzinfo is not None else d.replace(tzinfo=UTC)
+                    for d in raw_created
+                    if isinstance(d, datetime)
+                ]
                 created = min(candidates) if candidates else None
             elif isinstance(raw_created, datetime):
                 created = raw_created

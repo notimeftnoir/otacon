@@ -28,6 +28,8 @@ _ALLOWED_WEIGHT_KEYS: frozenset[str] = frozenset(
         "points_age_veteran",
         "points_cloned_title",
         "points_cloned_favicon",
+        "points_cloned_content",
+        "points_hotlinked_assets",
         "points_login_form",
         "points_dnsbl",
         "points_mail_spoofable",
@@ -60,6 +62,8 @@ class ScoringWeights:
         self.points_age_veteran = -30
         self.points_cloned_title = 25
         self.points_cloned_favicon = 35
+        self.points_cloned_content = 30
+        self.points_hotlinked_assets = 25
         self.points_login_form = 20
         self.points_dnsbl = 50
         self.points_mail_spoofable = 15

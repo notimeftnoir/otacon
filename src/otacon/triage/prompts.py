@@ -10,6 +10,7 @@ from prompt_toolkit.key_binding.key_processor import KeyPressEvent
 from prompt_toolkit.shortcuts import prompt as _pt_prompt
 from prompt_toolkit.validation import ValidationError, Validator
 
+from ..permutations.idn import to_ace
 from ..utils.validate import is_valid_domain, normalize_domain
 
 _POINTER = "[*]"
@@ -94,7 +95,7 @@ def _validate_domain(text: str) -> bool | str:
     domain = normalize_domain(text)
     if not domain:
         return "Domain cannot be empty"
-    if not is_valid_domain(domain):
+    if not is_valid_domain(to_ace(domain) or domain):
         return "Invalid domain (expected format: example.com)"
     return True
 

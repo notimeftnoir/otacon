@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterable
+
 from ..core.models import Permutation
 from ..core.types import PermutationType
 from ..utils.validate import is_valid_domain, normalize_domain
@@ -22,7 +24,13 @@ from .rules import (
 )
 
 
-def generate(domain: str, exclude: set[str] | None = None) -> list[Permutation]:
+def generate(
+    domain: str,
+    exclude: set[str] | None = None,
+    *,
+    extra_keywords: Iterable[str] | None = None,
+    extra_tlds: Iterable[str] | None = None,
+) -> list[Permutation]:
     """Generates deduplicated domain permutations with technique attribution.
 
     Returns an empty list for anything that is not a domain. Both CLI callers
@@ -70,7 +78,7 @@ def generate(domain: str, exclude: set[str] | None = None) -> list[Permutation]:
         (PermutationType.SOUNDSQUAT, rule_soundsquats(label), "phonetic substitution"),
         (PermutationType.VOWEL_SWAP, rule_vowel_swaps(label), "vowel substitution"),
         (PermutationType.PLURAL, rule_plurals(label), "plural/singular variation"),
-        (PermutationType.COMBO, rule_combos(label, tld), "appended bait word"),
+        (PermutationType.COMBO, rule_combos(label, tld, extra_keywords), "appended bait word"),
         (
             PermutationType.WWW_MERGE,
             rule_www_merge(label),
@@ -88,7 +96,13 @@ def generate(domain: str, exclude: set[str] | None = None) -> list[Permutation]:
             result.append(Permutation(domain=normalized, kind=kind, note=note))
 
     if tld:
-        for alt in _ALT_TLDS:
+        all_tlds: list[str] = list(_ALT_TLDS)
+        if extra_tlds:
+            for alt in extra_tlds:
+                cleaned_tld = alt.strip().lower().lstrip(".")
+                if cleaned_tld and cleaned_tld not in all_tlds:
+                    all_tlds.append(cleaned_tld)
+        for alt in all_tlds:
             if alt == tld:
                 continue
             swapped = to_ace(f"{label}.{alt}")

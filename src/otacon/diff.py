@@ -61,6 +61,7 @@ def _shared_options(old: ScanReport, new: ScanReport) -> ScanOptions:
         whois=a.whois and b.whois,
         dnsbl=a.dnsbl and b.dnsbl,
         ct=a.ct and b.ct,
+        asn=a.asn and b.asn,
     )
 
 
@@ -73,6 +74,7 @@ def _option_caveats(old: ScanReport, new: ScanReport) -> list[str]:
         ("whois", "registration dates"),
         ("dnsbl", "reputation lists"),
         ("ct", "Certificate Transparency discovery"),
+        ("asn", "ASN and hosting organization"),
     ):
         if getattr(a, flag) != getattr(b, flag):
             ran, skipped = ("earlier", "later") if getattr(a, flag) else ("later", "earlier")
@@ -81,7 +83,11 @@ def _option_caveats(old: ScanReport, new: ScanReport) -> list[str]:
 
 
 def _compare_results(
-    old: DomainResult, new: DomainResult, shared: ScanOptions | None = None
+    old: DomainResult,
+    new: DomainResult,
+    shared: ScanOptions | None = None,
+    *,
+    compare_score: bool | None = None,
 ) -> list[str]:
     """Generates human-readable descriptions of changes between two results.
 
@@ -91,10 +97,11 @@ def _compare_results(
     just been blacklisted — a nightly cron job's worth of false alarms.
     """
     opts = shared if shared is not None else ScanOptions()
+    scores_comparable = (opts == ScanOptions()) if compare_score is None else compare_score
     changes: list[str] = []
     # Scores are a function of every signal, so they are only comparable when
     # both scans gathered the same ones.
-    if old.risk_score != new.risk_score and opts == ScanOptions():
+    if old.risk_score != new.risk_score and scores_comparable:
         changes.append(f"Score shifted {old.risk_score} → {new.risk_score}")
 
     # DNS and MX are never gated by a flag: always comparable.
@@ -105,14 +112,46 @@ def _compare_results(
         changes.append("Mail server removed")
 
     if set(old.ip_addresses) != set(new.ip_addresses):
-        changes.append(f"IP changed: {', '.join(old.ip_addresses)} → {', '.join(new.ip_addresses)}")
+        old_ips = ", ".join(old.ip_addresses) or "none"
+        new_ips = ", ".join(new.ip_addresses) or "none"
+        changes.append(f"IP changed: {old_ips} → {new_ips}")
+
+    if set(old.ns_records) != set(new.ns_records):
+        old_ns = ", ".join(sorted(old.ns_records)) or "none"
+        new_ns = ", ".join(sorted(new.ns_records)) or "none"
+        changes.append(f"NS changed: {old_ns} → {new_ns}")
+
+    if opts.asn and old.asn != new.asn and (old.asn is not None or new.asn is not None):
+        changes.append(f"ASN changed: {old.asn or 'none'} → {new.asn or 'none'}")
 
     if opts.http:
         if not old.has_ssl and new.has_ssl:
             changes.append(f"SSL certificate added: {new.ssl_issuer or 'unknown'}")
+        elif old.has_ssl and new.has_ssl and old.ssl_issuer != new.ssl_issuer:
+            changes.append(
+                f"SSL issuer changed: {old.ssl_issuer or 'unknown'} → {new.ssl_issuer or 'unknown'}"
+            )
+
+        if old.http_status != new.http_status:
+            changes.append(
+                f"HTTP status changed: {old.http_status or 'none'} → {new.http_status or 'none'}"
+            )
+
+        if old.redirects_to != new.redirects_to:
+            changes.append(
+                f"Redirect changed: {old.redirects_to or 'none'} → {new.redirects_to or 'none'}"
+            )
+
+        if old.page_title != new.page_title:
+            changes.append(
+                f"Page title changed: {old.page_title or 'none'} → {new.page_title or 'none'}"
+            )
 
         if not old.favicon_matches_target and new.favicon_matches_target:
             changes.append("Favicon now matches target brand")
+
+        if not old.hotlinks_target and new.hotlinks_target:
+            changes.append("Now hotlinks assets from target brand")
 
         if not old.has_login_form and new.has_login_form:
             changes.append("Credential login form detected")
@@ -125,10 +164,11 @@ def _compare_results(
 
 def compute_diff(old: ScanReport, new: ScanReport) -> ReportDiff:
     """Computes differences between *old* and *new* scan reports."""
-    old_by_domain = {r.domain: r for r in old.results}
-    new_by_domain = {r.domain: r for r in new.results}
+    old_by_domain = {r.domain: r for r in old.registered}
+    new_by_domain = {r.domain: r for r in new.registered}
 
     shared = _shared_options(old, new)
+    same_options = old.options == new.options
     diff = ReportDiff(
         target=new.target or old.target,
         old_date=old.started_at,
@@ -138,11 +178,7 @@ def compute_diff(old: ScanReport, new: ScanReport) -> ReportDiff:
 
     for domain, res in new_by_domain.items():
         if domain not in old_by_domain:
-            status = (
-                "new_threat"
-                if res.risk_level.rank >= RiskLevel.LOW.rank or res.is_registered
-                else "new_safe"
-            )
+            status = "new_threat" if res.risk_level.rank >= RiskLevel.LOW.rank else "new_safe"
             diff.new_domains.append(
                 DomainDiff(
                     domain=domain,
@@ -152,7 +188,12 @@ def compute_diff(old: ScanReport, new: ScanReport) -> ReportDiff:
                 )
             )
         else:
-            changes = _compare_results(old_by_domain[domain], res, shared)
+            changes = _compare_results(
+                old_by_domain[domain],
+                res,
+                shared,
+                compare_score=same_options,
+            )
             if changes:
                 diff.modified_domains.append(
                     DomainDiff(

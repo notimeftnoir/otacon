@@ -60,6 +60,8 @@ state of the healthy web.
 |---|---|
 | Listed on **Spamhaus DBL / SURBL** — active threat | +50 |
 | **Favicon** matches the target — cloned visual brand | +35 |
+| **HTML / DOM content** SimHash similarity ≥0.85 to target | +30 |
+| **Brand asset hotlinking** — loads `img`/`script`/`link`/`form` directly from target | +25 |
 | **Page title** cloned or ≥0.5 similar to the target | +25 |
 | **Login form** / credential input detected | +20 |
 | **Domain age** &lt;7 days | +20 |
@@ -79,9 +81,9 @@ Three classifiers bypass the arithmetic entirely:
 
 | Classifier | Effect |
 |---|---|
-| **Sinkhole** — law-enforcement seizure or CERT sinkhole nameservers | score forced to 0 |
-| **Defensive registration** — redirects to the target and has no MX | score forced to 0 |
-| **Parked** — parking nameservers, IPs, or for-sale page | HTTP/DNS signals ignored |
+| **Sinkhole** — law-enforcement seizure or CERT sinkhole nameservers/IPs (title-only never overrides active phishing/MX/DBL signals) | score forced to 0 |
+| **Defensive registration** — redirects to the target (including multi-hop chains) and has no MX | score forced to 0 |
+| **Parked** — parking nameservers, IPs, or for-sale page (title-only never overrides login forms, cloned favicons, or brand hotlinking) | HTTP/DNS signals ignored |
 
 Certificate Transparency candidates are collapsed to the registered domain and must carry the
 brand label. The target, its subdomains, and every domain that shares a certificate with the

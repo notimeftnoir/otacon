@@ -11,10 +11,11 @@ from rich.console import Console
 from rich.markup import escape
 
 from ...permutations.generator import generate as run_generate
+from ...permutations.idn import to_ace
 from ...utils.validate import is_valid_domain, normalize_domain
 from ..output import write_text_output
 from ..state import _state
-from .scan import _load_exclusions
+from .scan import _load_exclusions, _load_project_config
 
 
 def execute_generate(
@@ -25,15 +26,26 @@ def execute_generate(
     output: Path | None,
     exclude: str | None,
     exclude_file: Path | None,
+    *,
+    config_file: Path | None = None,
 ) -> None:
     """Generates and prints domain variants without network checks."""
     quiet = _state(ctx).quiet
+    cfg = _load_project_config(config_file)
     domain = normalize_domain(domain)
-    if not is_valid_domain(domain):
+    if not is_valid_domain(to_ace(domain) or domain):
         console.print("[danger]Error: invalid domain format.[/danger]")
         raise typer.Exit(1)
-    exclusions = _load_exclusions(exclude, exclude_file)
-    perms = run_generate(domain, exclude=exclusions)
+    exclusions = set(cfg.exclude) | _load_exclusions(exclude, exclude_file)
+    if cfg.keywords or cfg.tlds:
+        perms = run_generate(
+            domain,
+            exclude=exclusions,
+            extra_keywords=cfg.keywords or None,
+            extra_tlds=cfg.tlds or None,
+        )
+    else:
+        perms = run_generate(domain, exclude=exclusions)
 
     console.print(
         f"[field]Generated[/field] [value]{len(perms)}[/value] "
