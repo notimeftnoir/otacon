@@ -20,6 +20,7 @@ from .content import (
 )
 
 _REDIRECT_MAX = 200
+_REDIRECT_PARSE_MAX = 2048
 _MAX_HTTP_REDIRECTS = 3
 _REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
 _BODY_CHUNK_SIZE = 8192
@@ -120,8 +121,8 @@ def _safe_favicon_url(scheme: str, domain: str, fav_url: str) -> str:
     return fav_url
 
 
-def _parse_redirect_hop(current_url: str, location: str) -> tuple[str, str, str, str] | None:
-    """Validates a redirect target, returning (next_url, scheme, host_ace, path) or None."""
+def _parse_redirect_hop(current_url: str, location: str) -> tuple[str, str, str, bool] | None:
+    """Validates a redirect target, returning (next_url, scheme, host_ace, is_root) or None."""
     try:
         next_url = urljoin(current_url, location)
         parsed = urlparse(next_url)
@@ -134,7 +135,8 @@ def _parse_redirect_hop(current_url: str, location: str) -> tuple[str, str, str,
     host_ace = to_ace(raw_host) or raw_host
     if not is_valid_domain(host_ace):
         return None
-    return next_url, parsed.scheme, host_ace, parsed.path or "/"
+    is_root = (parsed.path or "/") == "/" and not parsed.query
+    return next_url, parsed.scheme, host_ace, is_root
 
 
 def _is_target_host(host: str, target_ace: str) -> bool:
@@ -192,20 +194,23 @@ async def probe_http(
                 if server is not None:
                     server = _strip_unsafe_chars(server)
                 raw_location = resp.headers.get("location")
-                location = (
-                    _strip_unsafe_chars(raw_location)[:_REDIRECT_MAX]
+                cleaned_location = (
+                    _strip_unsafe_chars(raw_location)[:_REDIRECT_PARSE_MAX]
                     if raw_location is not None
                     else None
                 )
+                location = (
+                    cleaned_location[:_REDIRECT_MAX] if cleaned_location is not None else None
+                )
 
-                if status in _REDIRECT_STATUSES and location:
+                if status in _REDIRECT_STATUSES and cleaned_location and location:
                     last_redirect = location
-                    parsed_hop = _parse_redirect_hop(current_url, location)
+                    parsed_hop = _parse_redirect_hop(current_url, cleaned_location)
                     if parsed_hop is None or hop >= max_redirects:
                         return HTTPProbeResult(
                             status, server, last_redirect, None, False, None, redirect_chain=chain
                         )
-                    next_url, next_scheme, next_host, next_path = parsed_hop
+                    next_url, next_scheme, next_host, is_root = parsed_hop
                     if next_url in visited:
                         return HTTPProbeResult(
                             status, server, last_redirect, None, False, None, redirect_chain=chain
@@ -216,7 +221,7 @@ async def probe_http(
                         current_scheme == "http"
                         and next_scheme == "https"
                         and next_host == current_host
-                        and next_path == "/"
+                        and is_root
                     ):
                         return HTTPProbeResult(
                             status, server, last_redirect, None, False, None, redirect_chain=chain

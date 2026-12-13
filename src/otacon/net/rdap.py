@@ -6,6 +6,7 @@ import asyncio
 import ipaddress
 import json
 import logging
+import math
 from datetime import UTC, datetime
 from typing import Any
 from urllib.parse import quote, urljoin, urlparse
@@ -88,7 +89,12 @@ async def _fetch_rdap_json(
                 retried_429 = True
                 raw_after = resp.headers.get("retry-after", "")
                 try:
-                    delay = min(max(float(raw_after), 0.1), _MAX_RETRY_AFTER)
+                    parsed_after = float(raw_after)
+                    delay = (
+                        min(max(parsed_after, 0.1), _MAX_RETRY_AFTER)
+                        if math.isfinite(parsed_after)
+                        else 0.25
+                    )
                 except ValueError:
                     delay = 0.25
                 await asyncio.sleep(delay)

@@ -91,17 +91,26 @@ def _rescan_result(
     perm = Permutation(domain=result.domain, kind=result.kind, note=result.note)
     console.print(f"[muted]Rescanning {escape(result.domain)}…[/muted]")
 
-    async def _run() -> tuple[DomainResult, str | None]:
-        async with Resolver(
-            check_http=check_http,
-            target=target,
-            check_whois=opts.whois,
-            check_dnsbl=opts.dnsbl,
-        ) as resolver:
+    async def _run() -> tuple[DomainResult, str | None, int | None]:
+        resolver_kwargs: dict[str, object] = {
+            "check_http": check_http,
+            "target": target,
+            "check_whois": opts.whois,
+            "check_dnsbl": opts.dnsbl,
+        }
+        if not opts.asn:
+            resolver_kwargs["check_asn"] = False
+        async with Resolver(**resolver_kwargs) as resolver:  # type: ignore[arg-type]
             res = await resolver.check_one(perm)
-            return res, resolver.target_title
+            simhash = getattr(resolver, "target_simhash", None)
+            valid_simhash = (
+                simhash if isinstance(simhash, int) and not isinstance(simhash, bool) else None
+            )
+            return res, resolver.target_title, valid_simhash
 
-    raw, target_title = run_async(_run())
+    raw, target_title, target_simhash = run_async(_run())
+    if target_simhash is not None:
+        return scoring.score(raw, target, target_title=target_title, target_simhash=target_simhash)
     return scoring.score(raw, target, target_title=target_title)
 
 

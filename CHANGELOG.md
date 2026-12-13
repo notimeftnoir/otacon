@@ -77,6 +77,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   neutralised Markdown code-span/table injection, validated domains before
   opening in a browser, rejected reserved Windows device names in any path
   segment, and allowlisted `ScoringWeights` overrides.
+- Hardened webhook notifications (`otacon watch`): redacted secret URL path/query
+  tokens in warning logs and defanged/sanitized attacker-controlled change
+  details (URLs, domains, `@everyone`/`@here`/`<!channel>` mentions, backticks,
+  and newlines) before delivering chat alerts.
 - Bumped `filelock` to `4.5.1` to resolve known CVEs.
 
 ### Fixed
@@ -110,6 +114,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Invalid UTF-8 in a domain input file now produces a readable CLI error, and
   the guided workflow warns when it must continue without an unreadable
   whitelist.
+- `otacon watch` now preserves the last healthy SQLite baseline across transient
+  degraded cycles (preventing false-positive alert storms after a DNS outage),
+  isolates per-domain scan exceptions during multi-domain/interval monitoring,
+  and lets explicit `--webhook-format auto` override `otacon.toml`.
+- Hardened HTTP redirect/pinning, RDAP retry, config weights, diff, and triage
+  rescan: normalized pinned hostnames across case and trailing dots, preserved
+  long (>200-char) and query-bearing redirect URLs during probing, guarded RDAP
+  `Retry-After` against `NaN`/`Inf`, rejected boolean values and surfaced clean
+  CLI errors for invalid `[scoring]` overrides in `otacon.toml`, forwarded
+  `check_asn` and `target_simhash` during interactive rescans, and sorted IP
+  addresses deterministically in `otacon diff`.
 - Unsafe output paths and failed report writes are reported explicitly rather
   than being treated as successful exports.
 

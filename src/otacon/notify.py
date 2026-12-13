@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import re
 from typing import Any
 from urllib.parse import urlparse
 
@@ -11,15 +12,42 @@ import httpx
 from .config import parse_webhook_url
 from .core.types import RiskLevel
 from .diff import DomainDiff, ReportDiff
+from .net.content import _strip_unsafe_chars
 from .net.http import USER_AGENT
 
 _log = logging.getLogger("otacon.notify")
 _DISCORD_MAX_CHARS = 1950
+_CHANGE_DETAIL_MAX = 220
+_SCHEME_RE = re.compile(r"\bhttp(s?)://", re.IGNORECASE)
+_DOMAIN_DOT_RE = re.compile(r"(?<=[A-Za-z0-9])\.(?=[A-Za-z])")
+_MENTION_RE = re.compile(r"@(everyone|here)\b", re.IGNORECASE)
+_SLACK_MENTION_RE = re.compile(r"<!([^>]+)>")
 
 
 def _defang(domain: str) -> str:
     """Defangs dots in a domain so chat clients do not render clickable phishing links."""
     return domain.replace(".", "[.]")
+
+
+def _redact_webhook_url(url: str) -> str:
+    """Returns scheme and host only so secret webhook path tokens are never logged."""
+    parsed = urlparse(url)
+    host = parsed.hostname or ""
+    if ":" in host:
+        host = f"[{host}]"
+    port = f":{parsed.port}" if parsed.port is not None else ""
+    return f"{parsed.scheme}://{host}{port}/<redacted>"
+
+
+def _sanitize_alert_text(text: str) -> str:
+    """Defangs URLs/domains and neutralises chat mention or Markdown injection."""
+    cleaned = _strip_unsafe_chars(text.replace("\r", " ").replace("\n", " "))
+    cleaned = " ".join(cleaned.split()).replace("`", "'")
+    cleaned = _SCHEME_RE.sub(lambda m: f"hxxp{m.group(1).lower()}://", cleaned)
+    cleaned = _DOMAIN_DOT_RE.sub("[.]", cleaned)
+    cleaned = _MENTION_RE.sub(r"@ \1", cleaned)
+    cleaned = _SLACK_MENTION_RE.sub(r"< !\1>", cleaned)
+    return cleaned[:_CHANGE_DETAIL_MAX]
 
 
 def detect_webhook_format(url: str, explicit: str = "auto") -> str:
@@ -56,7 +84,8 @@ def filter_alertable_diff(diff: ReportDiff, min_risk: RiskLevel = RiskLevel.LOW)
 
 
 def _format_domain_line(item: DomainDiff, prefix: str) -> str:
-    details = f" — {'; '.join(item.changes)}" if item.changes else ""
+    safe_changes = [_sanitize_alert_text(c) for c in item.changes]
+    details = f" — {'; '.join(safe_changes)}" if safe_changes else ""
     return (
         f"- [{prefix}] `{_defang(item.domain)}` "
         f"({item.risk_level.value.upper()} {item.risk_score}/100){details}"
@@ -152,10 +181,10 @@ async def send_webhook(
                 resp = await http.post(safe_url, json=payload, headers=headers)
         if 200 <= resp.status_code < 300:
             return True
-        _log.warning("Webhook %s returned HTTP %d", safe_url, resp.status_code)
+        _log.warning("Webhook %s returned HTTP %d", _redact_webhook_url(safe_url), resp.status_code)
         return False
     except Exception as exc:
-        _log.warning("Webhook delivery to %s failed: %r", safe_url, exc)
+        _log.warning("Webhook delivery to %s failed: %r", _redact_webhook_url(safe_url), exc)
         return False
 
 

@@ -395,13 +395,14 @@ class Resolver:
 
     async def _pin_redirect_host(self, host: str) -> bool:
         """Resolves and pins a cross-host HTTP redirect target if it has only safe public IPs."""
-        if host in self._ip_pins:
+        key = host.lower().rstrip(".")
+        if key in self._ip_pins:
             return True
-        ips = await self._resolve_a(host)
+        ips = await self._resolve_a(key)
         safe_ip = first_safe_ip(ips)
         if safe_ip is None:
             return False
-        self._ip_pins[host] = safe_ip
+        self._ip_pins[key] = safe_ip
         return True
 
     async def _check_email_security(
@@ -439,7 +440,7 @@ class Resolver:
                 )
             return (False, None, None, None), HTTPProbeResult(None, None, None, None, False, None)
 
-        self._ip_pins[domain] = safe_ip
+        self._ip_pins[domain.lower().rstrip(".")] = safe_ip
         async with asyncio.TaskGroup() as tg:
             t_ssl = tg.create_task(self._check_ssl(domain, safe_ip))
             t_http = tg.create_task(self._probe_http(domain))

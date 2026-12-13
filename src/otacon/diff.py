@@ -112,8 +112,8 @@ def _compare_results(
         changes.append("Mail server removed")
 
     if set(old.ip_addresses) != set(new.ip_addresses):
-        old_ips = ", ".join(old.ip_addresses) or "none"
-        new_ips = ", ".join(new.ip_addresses) or "none"
+        old_ips = ", ".join(sorted(old.ip_addresses)) or "none"
+        new_ips = ", ".join(sorted(new.ip_addresses)) or "none"
         changes.append(f"IP changed: {old_ips} → {new_ips}")
 
     if set(old.ns_records) != set(new.ns_records):

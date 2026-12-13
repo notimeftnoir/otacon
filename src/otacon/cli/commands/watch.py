@@ -89,7 +89,10 @@ def execute_watch(
     except ValueError as exc:
         raise typer.BadParameter(str(exc)) from exc
 
-    resolved_format = webhook_format if webhook_format != "auto" else cfg.webhook_format
+    wf_source = ctx.get_parameter_source("webhook_format")
+    resolved_format = (
+        cfg.webhook_format if getattr(wf_source, "name", None) == "DEFAULT" else webhook_format
+    )
     min_level = RiskLevel(min_risk)
     exclusions = set(cfg.exclude) | _load_exclusions(exclude, exclude_file)
     weights = _load_weights(weights_file, cfg.scoring or None)
@@ -117,27 +120,33 @@ def execute_watch(
                 any_degraded = True
                 continue
 
-            previous = store.latest(d)
+            previous = store.latest(d, exclude_degraded=True) or store.latest(d)
             console.print(f"\n[brand]►[/brand] Watching [bold white]{escape(d)}[/bold white]")
-            report = run_async(
-                _run_scan(
-                    d,
-                    effective_concurrency,
-                    check_http=check_http,
-                    exclude=exclusions,
-                    quiet=quiet,
-                    weights=weights,
-                    check_whois=check_whois,
-                    check_dnsbl=check_dnsbl,
-                    check_ct=check_ct,
-                    check_asn=check_asn,
-                    nameservers=resolved_nameservers or None,
-                    extra_keywords=cfg.keywords or None,
-                    extra_tlds=cfg.tlds or None,
-                    proxy=resolved_proxy,
-                    console=console,
+            try:
+                report = run_async(
+                    _run_scan(
+                        d,
+                        effective_concurrency,
+                        check_http=check_http,
+                        exclude=exclusions,
+                        quiet=quiet,
+                        weights=weights,
+                        check_whois=check_whois,
+                        check_dnsbl=check_dnsbl,
+                        check_ct=check_ct,
+                        check_asn=check_asn,
+                        nameservers=resolved_nameservers or None,
+                        extra_keywords=cfg.keywords or None,
+                        extra_tlds=cfg.tlds or None,
+                        proxy=resolved_proxy,
+                        console=console,
+                    )
                 )
-            )
+            except Exception as exc:
+                console.print(f"[warn]⚠ Error watching {escape(d)}: {escape(str(exc))}[/warn]")
+                any_degraded = True
+                events.append({"target": d, "error": str(exc), "degraded": True})
+                continue
             store.save(report)
             if report.degraded:
                 any_degraded = True

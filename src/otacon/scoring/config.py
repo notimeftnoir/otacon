@@ -94,19 +94,25 @@ class ScoringWeights:
         if overrides:
             self._apply_overrides(overrides)
 
+    @staticmethod
+    def _coerce_int(value: Any, key: str) -> int:
+        if isinstance(value, bool):
+            raise TypeError(f"scoring weight {key!r} must be an integer, not bool")
+        return int(value)
+
     def _apply_overrides(self, overrides: dict[str, Any]) -> None:
         for k, v in overrides.items():
             if k == "kind_base" and isinstance(v, dict):
                 for p_name, val in v.items():
                     try:
                         p_type = PermutationType(p_name)
-                        self.kind_base[p_type] = int(val)
+                        self.kind_base[p_type] = self._coerce_int(val, f"kind_base.{p_name}")
                     except (ValueError, TypeError):
                         _log.debug("ignoring kind_base override %r=%r", p_name, val)
             elif k == "kind_base":
                 continue
             elif k in _ALLOWED_WEIGHT_KEYS:
-                setattr(self, k, int(v))
+                setattr(self, k, self._coerce_int(v, k))
             else:
                 _log.debug("ignoring unknown scoring weight override %r=%r", k, v)
 

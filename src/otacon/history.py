@@ -66,14 +66,21 @@ class ScanHistoryStore:
             conn.commit()
             return int(cur.lastrowid or 0)
 
-    def latest(self, target: str) -> ScanReport | None:
-        """Returns the most recent saved ScanReport for *target*, or None if unseen."""
+    def latest(self, target: str, *, exclude_degraded: bool = False) -> ScanReport | None:
+        """Returns the most recent saved ScanReport for *target*, or None if unseen.
+
+        When *exclude_degraded* is True, skips incomplete/degraded snapshots so a
+        transient DNS outage does not overwrite a healthy monitoring baseline.
+        """
         key = normalize_domain(target) or target
+        sql = (
+            "SELECT report_json FROM scans WHERE target = ? AND degraded = 0 "
+            "ORDER BY id DESC LIMIT 1"
+            if exclude_degraded
+            else "SELECT report_json FROM scans WHERE target = ? ORDER BY id DESC LIMIT 1"
+        )
         with contextlib.closing(self._connect()) as conn:
-            row = conn.execute(
-                "SELECT report_json FROM scans WHERE target = ? ORDER BY id DESC LIMIT 1",
-                (key,),
-            ).fetchone()
+            row = conn.execute(sql, (key,)).fetchone()
         if row is None:
             return None
         return ScanReport.model_validate_json(str(row[0]))

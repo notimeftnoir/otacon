@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import re
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any
 
 import httpx
@@ -16,18 +18,23 @@ from otacon import permutations
 from otacon.cli import app
 from otacon.core.models import DomainResult, ScanOptions, ScanReport
 from otacon.core.types import PermutationType, RiskLevel
-from otacon.diff import compute_diff
+from otacon.diff import DomainDiff, ReportDiff, compute_diff
 from otacon.engine.scanner import run_scan
+from otacon.history import ScanHistoryStore
 from otacon.net.content import _parse_title
 from otacon.net.dnsbl import check_dnsbl
 from otacon.net.http import probe_http
 from otacon.net.rdap import fetch_rdap
+from otacon.net.security import _PinnedNetworkBackend
 from otacon.net.whois import fetch_domain_age
+from otacon.notify import build_webhook_payload, send_webhook
 from otacon.permutations.idn import idn_squats
 from otacon.reporters.console import _age_cell
 from otacon.reporters.html import aggregate_html
 from otacon.scoring.classifiers import is_defensive, is_parked, is_sinkhole
+from otacon.scoring.config import ScoringWeights
 from otacon.scoring.engine import score
+from otacon.triage.actions import _rescan_result
 from otacon.triage.notice import build_takedown_notice
 from otacon.triage.prompts import _validate_domain
 
@@ -470,3 +477,354 @@ async def test_run_scan_empty_perms_preserves_scan_options(monkeypatch: pytest.M
         check_ct=False,
     )
     assert report.options == ScanOptions(http=False, whois=False, dnsbl=False, ct=False)
+
+
+# ---------------------------------------------------------------------------
+# Security & reliability audit round 2: notify, watch, classifiers, pinning,
+# redirect handling, RDAP NaN Retry-After, config weights, triage rescan
+# ---------------------------------------------------------------------------
+
+
+def test_webhook_markdown_sanitizes_urls_mentions_and_backticks() -> None:
+    """Attacker-controlled titles/redirects in chat alerts must be defanged and mention-safe."""
+    diff = ReportDiff(
+        target="example.com",
+        new_domains=[],
+        modified_domains=[
+            DomainDiff(
+                domain="examp1e.com",
+                status="modified",
+                risk_level=RiskLevel.CRITICAL,
+                risk_score=95,
+                changes=[
+                    "Redirect changed: none → https://evil.test/login",
+                    "Page title changed: none → @everyone <!channel> `click` http://phish.org\n# x",
+                ],
+            )
+        ],
+    )
+    slack_text = build_webhook_payload(diff, fmt="slack")["text"]
+    discord_text = build_webhook_payload(diff, fmt="discord")["content"]
+    for text in (slack_text, discord_text):
+        assert "https://evil.test" not in text
+        assert "http://phish.org" not in text
+        assert "hxxps://evil[.]test/login" in text
+        assert "hxxp://phish[.]org" in text
+        assert "@everyone" not in text
+        assert "<!channel>" not in text
+        assert "\n# x" not in text
+
+
+@pytest.mark.asyncio
+async def test_send_webhook_redacts_secret_token_in_warning_logs(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Secret tokens in Slack/Discord webhook paths must never appear in warning logs."""
+    secret_url = "https://hooks.slack.com/services/T000/B000/SUPER_SECRET_TOKEN_123"
+    diff = ReportDiff(
+        target="example.com",
+        new_domains=[
+            DomainDiff(
+                domain="examp1e.com",
+                status="new_threat",
+                risk_level=RiskLevel.HIGH,
+                risk_score=80,
+            )
+        ],
+    )
+
+    def fail_http(_req: httpx.Request) -> httpx.Response:
+        return httpx.Response(500, text="err")
+
+    def raise_err(_req: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("refused")
+
+    with caplog.at_level(logging.WARNING, logger="otacon.notify"):
+        async with httpx.AsyncClient(transport=httpx.MockTransport(fail_http)) as client:
+            assert not await send_webhook(secret_url, diff, client=client)
+        async with httpx.AsyncClient(transport=httpx.MockTransport(raise_err)) as client:
+            assert not await send_webhook(secret_url, diff, client=client)
+
+    combined = "\n".join(rec.getMessage() for rec in caplog.records)
+    assert "SUPER_SECRET_TOKEN_123" not in combined
+    assert "https://hooks.slack.com/<redacted>" in combined
+
+
+def test_watch_skips_degraded_snapshot_as_baseline_and_survives_domain_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A degraded DNS-outage cycle must not cause false-positive NEW alerts on recovery."""
+    db_file = tmp_path / "watch_audit.db"
+    webhook_calls: list[ReportDiff] = []
+
+    healthy_report = ScanReport(
+        target="example.com",
+        total_permutations=5,
+        results=[
+            DomainResult(
+                domain="known-threat.com",
+                kind=PermutationType.COMBO,
+                resolves=True,
+                has_mx=True,
+                risk_score=85,
+                risk_level=RiskLevel.CRITICAL,
+            )
+        ],
+    )
+    degraded_empty = ScanReport(
+        target="example.com",
+        total_permutations=5,
+        dns_queries=10,
+        dns_failures=8,
+        results=[],
+    )
+    cycle_reports = [healthy_report, degraded_empty, healthy_report]
+
+    async def fake_run_scan(domain: str, *_args: Any, **_kwargs: Any) -> ScanReport:
+        if domain == "broken.example":
+            raise RuntimeError("transient resolver crash")
+        return cycle_reports.pop(0)
+
+    async def fake_send_webhook(_url: str, diff: ReportDiff, **_kwargs: Any) -> bool:
+        webhook_calls.append(diff)
+        return True
+
+    monkeypatch.setattr("otacon.cli.commands.watch._run_scan", fake_run_scan)
+    monkeypatch.setattr("otacon.cli.commands.watch.send_webhook", fake_send_webhook)
+
+    runner = CliRunner()
+    args = [
+        "watch",
+        "broken.example",
+        "example.com",
+        "--db",
+        str(db_file),
+        "--webhook",
+        "https://hooks.slack.com/services/T/B/X",
+        "--min-risk",
+        "high",
+    ]
+    # Cycle 1: broken.example fails, example.com records healthy baseline
+    assert runner.invoke(app, args).exit_code == 0
+    # Cycle 2: DNS outage returns degraded empty report
+    assert runner.invoke(app, args).exit_code == 0
+    # Cycle 3: DNS recovers -> compared against Cycle 1 (healthy), NOT Cycle 2 (degraded)
+    assert runner.invoke(app, args).exit_code == 0
+    assert webhook_calls == []
+
+    store = ScanHistoryStore(db_file)
+    assert len(store.history("example.com", limit=10)) == 3
+    latest_healthy = store.latest("example.com", exclude_degraded=True)
+    assert latest_healthy is not None
+    assert not latest_healthy.degraded
+
+
+def test_watch_explicit_webhook_format_auto_overrides_config(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg = tmp_path / "otacon.toml"
+    cfg.write_text('[notify]\nformat = "slack"\n', encoding="utf-8")
+    db_file = tmp_path / "fmt.db"
+    seen_formats: list[str] = []
+
+    async def fake_run_scan(*_a: Any, **_k: Any) -> ScanReport:
+        return ScanReport(
+            target="example.com",
+            total_permutations=1,
+            results=[
+                DomainResult(
+                    domain="examp1e.com",
+                    kind=PermutationType.HOMOGLYPH,
+                    resolves=True,
+                    risk_score=85,
+                    risk_level=RiskLevel.CRITICAL,
+                )
+            ],
+        )
+
+    async def fake_send_webhook(_url: str, _diff: ReportDiff, **kwargs: Any) -> bool:
+        seen_formats.append(str(kwargs.get("fmt")))
+        return True
+
+    monkeypatch.setattr("otacon.cli.commands.watch._run_scan", fake_run_scan)
+    monkeypatch.setattr("otacon.cli.commands.watch.send_webhook", fake_send_webhook)
+
+    res = CliRunner().invoke(
+        app,
+        [
+            "watch",
+            "example.com",
+            "--config",
+            str(cfg),
+            "--db",
+            str(db_file),
+            "--webhook",
+            "https://siem.corp.local/hook",
+            "--webhook-format",
+            "auto",
+            "--alert-on-baseline",
+        ],
+    )
+    assert res.exit_code == 0
+    assert seen_formats == ["auto"]
+
+
+def test_classifiers_block_title_evasion_on_hotlinks_and_dnsbl() -> None:
+    """Hotlinking brand assets blocks sinkhole title evasion; DNSBL blocks parking evasion."""
+    hotlink_res = DomainResult(
+        domain="evil-brand.com",
+        kind=PermutationType.COMBO,
+        resolves=True,
+        hotlinks_target=True,
+        page_title="CERT.PL Sinkhole",
+    )
+    assert is_sinkhole(hotlink_res) is False
+
+    dnsbl_res = DomainResult(
+        domain="evil-dbl.com",
+        kind=PermutationType.COMBO,
+        resolves=True,
+        dnsbl_listed=True,
+        dnsbl_source="Spamhaus DBL (phishing)",
+        page_title="Domain for sale - Sedo",
+        server_header="sedo",
+    )
+    assert is_parked(dnsbl_res) is False
+
+
+def test_scoring_weights_rejects_bool_and_cli_reports_bad_toml_scoring(tmp_path: Path) -> None:
+    with pytest.raises(TypeError, match="not bool"):
+        ScoringWeights({"points_mx": True})
+
+    cfg = tmp_path / "otacon.toml"
+    cfg.write_text('domains = ["example.com"]\n\n[scoring]\npoints_mx = "oops"\n', encoding="utf-8")
+    res = CliRunner().invoke(app, ["scan", "--config", str(cfg)])
+    assert res.exit_code != 0
+    assert "invalid [scoring] overrides" in res.output
+
+
+@pytest.mark.asyncio
+async def test_pinned_network_backend_normalizes_case_and_trailing_dot() -> None:
+    captured: list[tuple[str, int]] = []
+
+    class _FakeDelegate:
+        async def connect_tcp(self, host: str, port: int, **_kwargs: Any) -> str:
+            captured.append((host, port))
+            return "stream"
+
+    backend = _PinnedNetworkBackend({"example.com": "93.184.216.34"})
+    backend._delegate = _FakeDelegate()  # type: ignore[assignment]
+    stream = await backend.connect_tcp("EXAMPLE.COM.", 443)
+    assert stream == "stream"
+    assert captured == [("93.184.216.34", 443)]
+
+
+@pytest.mark.asyncio
+async def test_probe_http_preserves_long_redirect_url_and_query_upgrade() -> None:
+    """Long redirects (>200 chars) and HTTP->HTTPS redirects with query strings must be followed."""
+    long_token = "a" * 240
+    target_url = f"https://evil.com/login?token={long_token}"
+    html_bytes = b"<html><head><title>Verify Account</title></head><body></body></html>"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.scheme == "http" and request.url.path in ("", "/"):
+            return httpx.Response(302, headers={"Location": target_url})
+        if request.url.scheme == "https" and str(request.url) == target_url:
+            return httpx.Response(200, stream=httpx.ByteStream(html_bytes))
+        raise httpx.ConnectError("closed")
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        res = await probe_http("evil.com", client)
+    assert res.status == 200
+    assert res.title == "Verify Account"
+    assert res.redirect is not None and len(res.redirect) == 200
+
+
+@pytest.mark.asyncio
+async def test_rdap_handles_nan_retry_after_header() -> None:
+    calls = 0
+
+    def handler(_req: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return httpx.Response(429, headers={"Retry-After": "nan"})
+        return httpx.Response(
+            200,
+            json={"events": [{"eventAction": "registration", "eventDate": "2021-06-01T00:00:00Z"}]},
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        created = await fetch_rdap("example.com", client=client, timeout=5.0)
+    assert created == datetime(2021, 6, 1, 0, 0, tzinfo=UTC)
+    assert calls == 2
+
+
+def test_triage_rescan_forwards_check_asn_and_target_simhash(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    init_kwargs: dict[str, Any] = {}
+    score_kwargs: dict[str, Any] = {}
+
+    class _FakeResolver:
+        def __init__(self, **kwargs: Any) -> None:
+            init_kwargs.update(kwargs)
+            self.target_title = "Brand Portal"
+            self.target_simhash = 0x123456789ABCDEF0
+
+        async def __aenter__(self) -> _FakeResolver:
+            return self
+
+        async def __aexit__(self, *_exc: object) -> None:
+            return None
+
+        async def check_one(self, perm: Any) -> DomainResult:
+            return DomainResult(domain=perm.domain, kind=perm.kind, resolves=True)
+
+    def fake_score(res: DomainResult, target: str, **kwargs: Any) -> DomainResult:
+        score_kwargs.update(kwargs)
+        return res
+
+    monkeypatch.setattr("otacon.triage.actions.Resolver", _FakeResolver)
+    monkeypatch.setattr("otacon.triage.actions.scoring.score", fake_score)
+
+    existing = DomainResult(domain="examp1e.com", kind=PermutationType.HOMOGLYPH, resolves=True)
+    _rescan_result(
+        existing,
+        "example.com",
+        True,
+        Console(quiet=True),
+        ScanOptions(http=True, whois=False, dnsbl=False, ct=False, asn=False),
+    )
+    assert init_kwargs["check_asn"] is False
+    assert score_kwargs["target_simhash"] == 0x123456789ABCDEF0
+
+
+def test_diff_sorts_ip_addresses_deterministically() -> None:
+    old = ScanReport(
+        target="example.com",
+        results=[
+            DomainResult(
+                domain="examp1e.com",
+                kind=PermutationType.TYPO,
+                resolves=True,
+                ip_addresses=["203.0.113.9", "198.51.100.2"],
+            )
+        ],
+    )
+    new = ScanReport(
+        target="example.com",
+        results=[
+            DomainResult(
+                domain="examp1e.com",
+                kind=PermutationType.TYPO,
+                resolves=True,
+                ip_addresses=["203.0.113.50", "198.51.100.1"],
+            )
+        ],
+    )
+    diff = compute_diff(old, new)
+    assert (
+        "IP changed: 198.51.100.2, 203.0.113.9 → 198.51.100.1, 203.0.113.50"
+        in diff.modified_domains[0].changes
+    )

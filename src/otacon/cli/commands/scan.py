@@ -78,7 +78,10 @@ def _load_weights(
 ) -> ScoringWeights:
     merged: dict[str, object] = dict(base_overrides) if base_overrides else {}
     if not file:
-        return ScoringWeights(merged or None)
+        try:
+            return ScoringWeights(merged or None)
+        except (ValueError, TypeError) as exc:
+            raise typer.BadParameter(f"invalid [scoring] overrides in config: {exc}") from exc
     try:
         content = file.read_text(encoding="utf-8")
         data = json.loads(content)

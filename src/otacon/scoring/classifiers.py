@@ -123,6 +123,7 @@ def is_sinkhole(result: DomainResult) -> bool:
     if (
         result.has_login_form
         or result.favicon_matches_target
+        or result.hotlinks_target
         or result.has_mx
         or result.dnsbl_listed
     ):
@@ -145,8 +146,13 @@ def is_parked(result: DomainResult) -> bool:
         return True
 
     # Do not let attacker-controlled HTTP headers/titles downgrade a page that
-    # already shows active credential-harvesting or brand-cloning indicators.
-    if result.has_login_form or result.favicon_matches_target or result.hotlinks_target:
+    # already shows active credential-harvesting, brand-cloning, or DNSBL indicators.
+    if (
+        result.has_login_form
+        or result.favicon_matches_target
+        or result.hotlinks_target
+        or result.dnsbl_listed
+    ):
         return False
 
     title = (result.page_title or "").lower()

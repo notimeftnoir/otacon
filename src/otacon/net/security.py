@@ -30,7 +30,8 @@ class _PinnedNetworkBackend(httpcore.AsyncNetworkBackend):
         socket_options: Any = None,
     ) -> httpcore.AsyncNetworkStream:
         """Connects directly to the vetted IP pinned for host, refusing unpinned hosts."""
-        ip = self._pins.get(host)
+        key = host.lower().rstrip(".")
+        ip = self._pins.get(key)
         if ip is None:
             raise httpcore.ConnectError(f"refusing unpinned connect to {host!r}")
         return await self._delegate.connect_tcp(
