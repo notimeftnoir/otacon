@@ -222,6 +222,8 @@ def _domain_cell(r: DomainResult) -> str:
         badges.append('<span class="badge critical">DBL listed</span>')
     if r.favicon_matches_target:
         badges.append('<span class="badge critical">cloned favicon</span>')
+    if r.hotlinks_target:
+        badges.append('<span class="badge critical">hotlinks brand</span>')
     if r.has_login_form:
         badges.append('<span class="badge warn">login form</span>')
     if r.has_mx and r.is_mail_spoofable:
@@ -229,7 +231,14 @@ def _domain_cell(r: DomainResult) -> str:
             '<span class="badge warn" title="No DMARC enforcement - email spoofable">'
             "spoofable mail</span>"
         )
+    if r.cluster_id:
+        badges.append(f'<span class="badge info">{_h(r.cluster_id)}</span>')
     badge_html = f" {' '.join(badges)}" if badges else ""
+
+    asn_meta = ""
+    if r.asn:
+        asn_text = f"{r.asn} ({r.asn_org})" if r.asn_org else r.asn
+        asn_meta = f' <span class="technique">· {_h(asn_text)}</span>'
 
     parts: list[str] = [
         f'<span class="domain-name" title="{dom}">'
@@ -237,7 +246,7 @@ def _domain_cell(r: DomainResult) -> str:
         f" {sandbox_link}"
         f"{badge_html}"
         f"</span>",
-        f'<br><span class="technique">{_h(r.kind.value)}</span>',
+        f'<br><span class="technique">{_h(r.kind.value)}</span>{asn_meta}',
     ]
     if r.is_likely_defensive and r.redirects_to:
         parsed = parse_redirect(r.redirects_to)
@@ -521,16 +530,15 @@ def aggregate_html(reports: dict[str, ScanReport]) -> str:
     )
 
     domain_sections = ""
-    for domain, report in reports.items():
+    for idx, (domain, report) in enumerate(reports.items()):
         rows = sorted(report.registered, key=lambda r: r.risk_score, reverse=True)
-        safe_dom = _h(domain).replace(".", "-")
         domain_sections += (
             f'<h2 id="{_h(domain)}">{_h(domain)}</h2>'
             f'<div class="verdict">{_verdict_html(report)}</div>'
             f"{
                 _table_html(
                     rows,
-                    prefix=f'f-{safe_dom}',
+                    prefix=f'f-{idx}',
                     empty_message=(
                         'No registered variants were observed in completed checks.'
                         if report.degraded

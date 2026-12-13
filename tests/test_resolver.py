@@ -323,6 +323,8 @@ def _patch_network(r: Resolver, *, resolve_ips: list[str]):
     stack.enter_context(
         patch("otacon.net.resolver.fetch_domain_age", new=AsyncMock(return_value=(None, None)))
     )
+    stack.enter_context(patch.object(r, "_lookup_asn", new=AsyncMock(return_value=(None, None))))
+    stack.enter_context(patch.object(r, "_lookup_asn", new=AsyncMock(return_value=(None, None))))
     return stack
 
 

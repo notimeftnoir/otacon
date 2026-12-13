@@ -6,7 +6,7 @@ _[← back to the README](../README.md)_ · [Usage](USAGE.md) · [Scoring](SCORI
 
 Add a brand-protection gate to your release pipeline. If a critical impersonation goes live, the pipeline fails.
 
-### GitHub Actions
+### GitHub Actions (with SARIF upload to Security tab)
 
 ```yaml
 name: brand-protection
@@ -17,21 +17,35 @@ on:
 
 permissions:
   contents: read
+  security-events: write
 
 jobs:
   scan:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/setup-python@v7
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
       - run: pip install otacon
-      - run: otacon scan example.com --json report.json --fail-on critical
+      - run: otacon scan example.com --json report.json --sarif otacon.sarif --fail-on critical
+      - if: always()
+        uses: github/codeql-action/upload-sarif@v3
+        with:
+          sarif_file: otacon.sarif
       - if: failure()
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@v4
         with:
           name: otacon-report
           path: report.json
+```
+
+### Continuous SOC Monitoring (cron + SQLite + Slack/Discord webhook)
+
+```bash
+# Run once per hour from cron or a CI runner with cached history DB:
+otacon watch --config otacon.toml --db /var/lib/otacon/history.db \
+  --webhook "$SLACK_WEBHOOK_URL" --min-risk medium --fail-on-threats
 ```
 
 ### GitLab CI

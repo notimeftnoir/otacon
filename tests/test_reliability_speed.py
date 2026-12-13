@@ -307,7 +307,7 @@ async def test_fetch_rdap_retries_once_on_429() -> None:
 
 @pytest.mark.asyncio
 async def test_check_one_overlaps_probe_and_enrichment() -> None:
-    r = Resolver(check_http=True, check_whois=True, check_dnsbl=True)
+    r = Resolver(check_http=True, check_whois=True, check_dnsbl=True, check_asn=False)
 
     async def fake_a(_d: str) -> list[str]:
         return ["93.184.216.34"]

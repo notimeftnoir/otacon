@@ -64,12 +64,15 @@ async def _fetch_rdap_json(
     """Follows bounded HTTPS-only RDAP redirects and caps the JSON response body."""
     url = start_url
     retried_429 = False
-    for _ in range(_MAX_RDAP_REDIRECTS + 1):
+    redirects = 0
+    while True:
         if not _is_safe_rdap_url(url):
             _log.debug("Refusing unsafe RDAP URL: %s", url)
             return None, None
         async with client.stream("GET", url, headers=headers, follow_redirects=False) as resp:
             if resp.status_code in _REDIRECT_STATUSES:
+                if redirects >= _MAX_RDAP_REDIRECTS:
+                    return None, None
                 location = resp.headers.get("location")
                 if not location:
                     return None, resp.status_code
@@ -79,6 +82,7 @@ async def _fetch_rdap_json(
                     if base is not None:
                         tld_cache[tld] = base
                 url = next_url
+                redirects += 1
                 continue
             if resp.status_code == 429 and not retried_429:
                 retried_429 = True
@@ -96,7 +100,6 @@ async def _fetch_rdap_json(
                 _log.debug("RDAP response exceeded %d-byte cap for %s", _MAX_RDAP_BYTES, url)
                 return None, resp.status_code
             return json.loads(raw.decode("utf-8", "replace")), 200
-    return None, None
 
 
 async def fetch_rdap(
@@ -153,7 +156,7 @@ async def fetch_rdap(
             async with asyncio.timeout(timeout):
                 data = await _run(client)
         else:
-            async with httpx.AsyncClient(follow_redirects=False) as c:
+            async with httpx.AsyncClient(follow_redirects=False, timeout=timeout) as c:
                 async with asyncio.timeout(timeout):
                     data = await _run(c)
         if not isinstance(data, dict):

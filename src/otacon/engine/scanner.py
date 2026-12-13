@@ -6,7 +6,9 @@ import asyncio
 import logging
 import time
 from collections import Counter
+from collections.abc import Iterable
 from contextlib import AsyncExitStack
+from typing import Any
 
 from rich.console import Console, Group
 from rich.live import Live
@@ -24,6 +26,7 @@ from ..core.models import DomainResult, Permutation, ScanOptions, ScanReport
 from ..core.types import PermutationType
 from ..net.resolver import Resolver
 from ..reporters.console import build_live_table
+from ..scoring.clustering import assign_clusters
 from ..scoring.config import ScoringWeights
 from ..scoring.engine import score
 from .pool import ResourceLimiter
@@ -97,13 +100,37 @@ async def run_scan(
     check_whois: bool = True,
     check_dnsbl: bool = True,
     check_ct: bool = True,
+    check_asn: bool = True,
+    nameservers: list[str] | None = None,
+    extra_keywords: Iterable[str] | None = None,
+    extra_tlds: Iterable[str] | None = None,
+    proxy: str | None = None,
 ) -> ScanReport:
     """Scans all permutations of target using structured concurrency."""
     # The package attribute, looked up at call time, so patching
     # otacon.permutations.generate reaches the scan.
-    perms = await asyncio.to_thread(permutations.generate, target, exclude=exclude)
+    if extra_keywords or extra_tlds:
+        perms = await asyncio.to_thread(
+            permutations.generate,
+            target,
+            exclude=exclude,
+            extra_keywords=extra_keywords,
+            extra_tlds=extra_tlds,
+        )
+    else:
+        perms = await asyncio.to_thread(permutations.generate, target, exclude=exclude)
     if not perms:
-        return ScanReport(target=target, total_permutations=0)
+        return ScanReport(
+            target=target,
+            total_permutations=0,
+            options=ScanOptions(
+                http=check_http,
+                whois=check_whois,
+                dnsbl=check_dnsbl,
+                ct=check_ct,
+                asn=check_asn,
+            ),
+        )
 
     safe_concurrency = ResourceLimiter.compute_safe_concurrency(concurrency)
     results: list[DomainResult] = []
@@ -122,21 +149,32 @@ async def run_scan(
                 Live(progress, console=console, refresh_per_second=4, transient=True)
             )
 
-        resolver = await stack.enter_async_context(
-            Resolver(
-                concurrency=safe_concurrency,
-                check_http=check_http,
-                target=target,
-                check_whois=check_whois,
-                check_dnsbl=check_dnsbl,
-            )
-        )
+        resolver_kwargs: dict[str, Any] = {
+            "concurrency": safe_concurrency,
+            "check_http": check_http,
+            "target": target,
+            "check_whois": check_whois,
+            "check_dnsbl": check_dnsbl,
+        }
+        if nameservers:
+            resolver_kwargs["nameservers"] = nameservers
+        if not check_asn:
+            resolver_kwargs["check_asn"] = False
+        if proxy:
+            resolver_kwargs["proxy"] = proxy
+        resolver = await stack.enter_async_context(Resolver(**resolver_kwargs))
 
         async with asyncio.TaskGroup() as tg:
 
             async def _worker(p: Permutation) -> None:
                 raw_result = await resolver.check_one(p)
-                scored = score(raw_result, target, weights, resolver.target_title)
+                scored = score(
+                    raw_result,
+                    target,
+                    weights,
+                    resolver.target_title,
+                    target_simhash=getattr(resolver, "target_simhash", None),
+                )
                 results.append(scored)
                 if scored.is_registered:
                     hits.append(scored)
@@ -188,6 +226,7 @@ async def run_scan(
         ct_unavailable = bool(getattr(resolver, "ct_unavailable", False))
 
     results.sort(key=lambda r: (-r.risk_score, r.domain))
+    clusters = assign_clusters(results)
     report = ScanReport(
         target=target,
         total_permutations=len(perms),
@@ -199,7 +238,14 @@ async def run_scan(
         dnsbl_refused=dnsbl_refused,
         dnsbl_unavailable=dnsbl_unavailable,
         ct_unavailable=ct_unavailable,
-        options=ScanOptions(http=check_http, whois=check_whois, dnsbl=check_dnsbl, ct=check_ct),
+        options=ScanOptions(
+            http=check_http,
+            whois=check_whois,
+            dnsbl=check_dnsbl,
+            ct=check_ct,
+            asn=check_asn,
+        ),
+        clusters=clusters,
     )
 
     if progress is not None:

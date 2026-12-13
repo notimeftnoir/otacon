@@ -67,14 +67,21 @@ class DomainResult:
     http_status: int | None = None
     server_header: str | None = None
     redirects_to: str | None = None
+    redirect_chain: list[str] = field(default_factory=list)
 
     page_title: str | None = None
     title_similarity: float | None = None
+    html_simhash: int | None = None
+    content_similarity: float | None = None
+    hotlinks_target: bool = False
 
     created_at: datetime | None = None
     age_days: int | None = None
 
     ns_records: list[str] = field(default_factory=list)
+    asn: str | None = None
+    asn_org: str | None = None
+    cluster_id: str | None = None
 
     has_spf: bool = False
     spf_record: str | None = None
@@ -145,6 +152,7 @@ class ScanOptions:
     whois: bool = True
     dnsbl: bool = True
     ct: bool = True
+    asn: bool = True
 
 
 def _report_fields(schema: ScanReportSchema) -> dict[str, Any]:
@@ -181,6 +189,8 @@ class ScanReport:
     """True when a DNSBL lookup failed rather than returning a usable answer."""
     ct_unavailable: bool = False
     """True when Certificate Transparency discovery returned an incomplete result."""
+    clusters: dict[str, list[str]] = field(default_factory=dict)
+    """Campaign clusters grouping registered lookalikes that share infrastructure."""
 
     @property
     def dns_failure_ratio(self) -> float:
